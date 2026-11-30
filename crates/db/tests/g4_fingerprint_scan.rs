@@ -29,6 +29,133 @@ async fn superuser_pool() -> PgPool {
         .expect("以 postgres 连测试 tgm 库失败")
 }
 
+async fn database_superuser_pool(database: &str) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "postgres://postgres:pw@127.0.0.1:{}/{database}",
+            support::direct_port()
+        ))
+        .await
+        .expect("以 postgres 连隔离测试库失败")
+}
+
+struct TrimSourceRole {
+    name: String,
+}
+
+impl TrimSourceRole {
+    async fn create(global_admin: &PgPool, database_admin: &PgPool) -> Self {
+        let name = format!("g4_trim_src_{}", std::process::id());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {name} LOGIN PASSWORD 'trim-source-test' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION"
+        )))
+        .execute(global_admin)
+        .await
+        .expect("创建裁剪源受限角色失败");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "GRANT USAGE ON SCHEMA public TO {name}"
+        )))
+        .execute(database_admin)
+        .await
+        .expect("授权裁剪源角色 schema 使用权限失败");
+        for (table, columns) in [
+            (
+                "notify_dedup",
+                "tenant_id, fingerprint, target_ref, status, last_sent_at, expires_at",
+            ),
+            (
+                "delivery_tasks",
+                "tenant_id, id, tenant_event_id, notification_fingerprint, notification_target_ref, status, completed_at",
+            ),
+            (
+                "tenant_events",
+                "tenant_id, id, canonical_event_id, matched_keywords",
+            ),
+            ("canonical_events", "id, sender_id, text, caption"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "GRANT SELECT ({columns}) ON public.{table} TO {name}"
+            )))
+            .execute(database_admin)
+            .await
+            .expect("授权裁剪源最小列读取失败");
+        }
+        for table in ["notify_dedup", "delivery_tasks", "tenant_events"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE POLICY {name}_tenant_read ON public.{table} FOR SELECT TO {name}
+                 USING (tenant_id = current_setting('app.tenant_id')::bigint)"
+            )))
+            .execute(database_admin)
+            .await
+            .expect("创建裁剪源租户读取策略失败");
+        }
+        Self { name }
+    }
+
+    async fn pool(&self, database: &str) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "postgres://{}:trim-source-test@127.0.0.1:{}/{database}",
+                self.name,
+                support::direct_port()
+            ))
+            .await
+            .expect("以无 content_hash 读取权限的裁剪角色连接失败")
+    }
+
+    async fn cleanup(&self, global_admin: &PgPool, database_admin: &PgPool) {
+        for table in ["notify_dedup", "delivery_tasks", "tenant_events"] {
+            let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP POLICY IF EXISTS {}_tenant_read ON public.{table}",
+                self.name
+            )))
+            .execute(database_admin)
+            .await;
+            assert!(result.is_ok(), "清理裁剪源策略失败");
+        }
+        for (table, columns) in [
+            (
+                "notify_dedup",
+                "tenant_id, fingerprint, target_ref, status, last_sent_at, expires_at",
+            ),
+            (
+                "delivery_tasks",
+                "tenant_id, id, tenant_event_id, notification_fingerprint, notification_target_ref, status, completed_at",
+            ),
+            (
+                "tenant_events",
+                "tenant_id, id, canonical_event_id, matched_keywords",
+            ),
+            ("canonical_events", "id, sender_id, text, caption"),
+        ] {
+            let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "REVOKE SELECT ({columns}) ON public.{table} FROM {}",
+                self.name
+            )))
+            .execute(database_admin)
+            .await;
+            assert!(result.is_ok(), "撤销裁剪源角色列权限失败");
+        }
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "REVOKE USAGE ON SCHEMA public FROM {}",
+            self.name
+        )))
+        .execute(database_admin)
+        .await;
+        assert!(result.is_ok(), "撤销裁剪源角色 schema 权限失败");
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY {}", self.name)))
+            .execute(database_admin)
+            .await;
+        assert!(result.is_ok(), "清除裁剪源角色残留授权失败");
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {}", self.name)))
+            .execute(global_admin)
+            .await;
+        assert!(result.is_ok(), "清理裁剪源角色失败: {result:?}");
+    }
+}
+
 struct ScanRole {
     name: String,
 }
@@ -115,8 +242,8 @@ async fn seed_source(admin: &PgPool) -> i64 {
     ] {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO canonical_events
-                (adapter, receiver_identity_id, tg_chat_id, tg_message_id, message_date, sender_id, text)
-             VALUES ('bot', $1, -9100, $2, '2026-06-01T10:00:00Z', $3, $4) RETURNING id",
+                (adapter, receiver_identity_id, tg_chat_id, tg_message_id, message_date, sender_id, text, content_hash)
+             VALUES ('bot', $1, -9100, $2, '2026-06-01T10:00:00Z', $3, $4, 'synthetic-forbidden-content-hash') RETURNING id",
         )
         .bind(identity)
         .bind(message_id)
@@ -250,6 +377,17 @@ async fn trim_scan_destroy_lifecycle_only_outputs_aggregates(admin: PgPool) {
     let scan_role = ScanRole::create(&superuser).await;
     scan_role.grant_connect(&superuser, &dest_db).await;
 
+    let source_admin = database_superuser_pool(&source_db).await;
+    let trim_source_role = TrimSourceRole::create(&superuser, &source_admin).await;
+    let source = trim_source_role.pool(&source_db).await;
+    let hash_readable: bool = sqlx::query_scalar(
+        "SELECT has_column_privilege(current_user, 'public.canonical_events', 'content_hash', 'SELECT')",
+    )
+    .fetch_one(&source)
+    .await
+    .expect("检查裁剪源 content_hash 权限失败");
+    assert!(!hash_readable, "裁剪源角色不得读取 content_hash");
+
     let scope = scan::ApprovedScope {
         approval_ref: "TEST-G4-001".to_owned(),
         tenants: vec![tenant],
@@ -261,7 +399,7 @@ async fn trim_scan_destroy_lifecycle_only_outputs_aggregates(admin: PgPool) {
         max_rows: 1_000,
         max_duration_secs: 300,
     };
-    let trim = scan::run_trim(&admin, &dest, &scope, &scan_role.name)
+    let trim = scan::run_trim(&source, &dest, &scope, &scan_role.name)
         .await
         .expect("裁剪失败");
     assert!(!trim.stopped_by_rows);
@@ -269,9 +407,21 @@ async fn trim_scan_destroy_lifecycle_only_outputs_aggregates(admin: PgPool) {
     assert_eq!(trim.delivery_task_rows, 3);
     assert_eq!(trim.tenant_event_rows, 3);
     assert_eq!(trim.canonical_event_rows, 3);
+    let copied_content_hash: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'canonical_events'
+               AND column_name = 'content_hash'
+         )",
+    )
+    .fetch_one(&dest)
+    .await
+    .expect("检查裁剪副本字段失败");
+    assert!(!copied_content_hash, "content_hash 不得进入裁剪副本");
 
     // 重复裁剪必须被拒绝：目标已带标记。
-    let again = scan::run_trim(&admin, &dest, &scope, &scan_role.name).await;
+    let again = scan::run_trim(&source, &dest, &scope, &scan_role.name).await;
     assert!(
         matches!(again, Err(scan::ScanError::Destination(_))),
         "重复裁剪应被拒绝：{again:?}"
@@ -336,8 +486,11 @@ async fn trim_scan_destroy_lifecycle_only_outputs_aggregates(admin: PgPool) {
     assert!(scan::run_destroy(&scan_pool).await.is_err());
 
     scan_pool.close().await;
+    source.close().await;
     dest.close().await;
     scan_role.cleanup(&superuser).await;
+    trim_source_role.cleanup(&superuser, &source_admin).await;
+    source_admin.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS {dest_db}"
     )))

@@ -16,7 +16,7 @@
 //!
 //! 输出纪律：扫描只在隔离进程内存中重算指纹，报告只含聚合计数与停止标志；
 //! 消息正文、关键词、sender id、存储指纹值与 `content_hash` 不进入任何
-//! 返回值、日志或错误信息（提案 §二 第 5 条）。
+//! 返回值、日志、错误信息或裁剪副本（提案 §二 第 5 条）。
 
 use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgPool, Row};
@@ -573,8 +573,7 @@ const TRIM_TABLE_DDLS: &[&str] = &[
         id BIGINT PRIMARY KEY,
         sender_id BIGINT,
         text TEXT,
-        caption TEXT,
-        content_hash TEXT
+        caption TEXT
     )",
 ];
 
@@ -948,7 +947,7 @@ async fn trim_tenant(
             Vec::new()
         } else {
             sqlx::query(
-                "SELECT id, sender_id, text, caption, content_hash
+                "SELECT id, sender_id, text, caption
                    FROM canonical_events
                   WHERE id = ANY($1)",
             )
@@ -1008,15 +1007,14 @@ async fn trim_tenant(
         }
         for event in &canonical_events {
             sqlx::query(
-                "INSERT INTO canonical_events (id, sender_id, text, caption, content_hash)
-                 VALUES ($1, $2, $3, $4, $5)
+                "INSERT INTO canonical_events (id, sender_id, text, caption)
+                 VALUES ($1, $2, $3, $4)
                  ON CONFLICT DO NOTHING",
             )
             .bind(event.get::<i64, _>("id"))
             .bind(event.get::<Option<i64>, _>("sender_id"))
             .bind(event.get::<Option<String>, _>("text"))
             .bind(event.get::<Option<String>, _>("caption"))
-            .bind(event.get::<Option<String>, _>("content_hash"))
             .execute(&mut *dest_tx)
             .await?;
         }
