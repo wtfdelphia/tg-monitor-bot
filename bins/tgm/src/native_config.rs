@@ -164,6 +164,23 @@ fn validate(role: config::Role, values: &BTreeMap<String, Zeroizing<String>>) ->
         get("TGM_KMS_ENDPOINT_INSECURE_ACK"),
         get("TGM_PROFILE"),
     ));
+    problems.extend(config::check_openbao_backend(
+        role,
+        &config::OpenBaoBackendEnv {
+            backend: get("TGM_KEK_BACKEND"),
+            addr: get("TGM_OPENBAO_ADDR"),
+            token: get("TGM_OPENBAO_TOKEN"),
+            key: get("TGM_OPENBAO_KEY"),
+            key_version: get("TGM_OPENBAO_KEY_VERSION"),
+            cacert: get("TGM_OPENBAO_CACERT"),
+            kms_key_arn: get("TGM_KMS_KEY_ARN"),
+            local_kek: get("TGM_LOCAL_KEK"),
+            kms_endpoint: get("TGM_KMS_ENDPOINT"),
+            kms_ack: get("TGM_KMS_ENDPOINT_INSECURE_ACK"),
+            imds_disabled: get("AWS_EC2_METADATA_DISABLED"),
+            present: &present,
+        },
+    ));
     ensure!(
         problems.is_empty(),
         "环境文件有 {} 项角色配置错误；按 eng/01 检查，变量值不会输出",
@@ -181,6 +198,12 @@ fn validate(role: config::Role, values: &BTreeMap<String, Zeroizing<String>>) ->
         ensure!(
             tgm_core::kek::EnvKek::new(profile, get("TGM_LOCAL_KEK").unwrap_or_default()).is_ok(),
             "环境文件的本地 KEK 配置不合法"
+        );
+    }
+    if let Some(cacert) = get("TGM_OPENBAO_CACERT") {
+        ensure!(
+            super::openbao_kek::OpenBaoKek::validate_ca_cert(cacert).is_ok(),
+            "OpenBao CA 文件无效或权限过宽；变量值不会输出"
         );
     }
     if let Some(arn) = get("TGM_KMS_KEY_ARN") {

@@ -35,7 +35,7 @@ pub enum ConfigProblem {
     #[error("TGM_OIDC_ALG 的 profile 登录只接受 RS256 或 ES256，收到 {0:?}")]
     InvalidOidcAlgorithm(String),
 
-    #[error("TGM_KEK_BACKEND 只接受 kms 或 env")]
+    #[error("TGM_KEK_BACKEND 只接受 kms、openbao 或 env")]
     InvalidKekBackend,
 
     #[error("TGM_KEK_BACKEND=kms 时必须设置 TGM_KMS_KEY_ARN")]
@@ -43,6 +43,24 @@ pub enum ConfigProblem {
 
     #[error("TGM_KEK_BACKEND=kms 时不得设置 TGM_LOCAL_KEK")]
     UnexpectedLocalKek,
+
+    #[error("TGM_KEK_BACKEND=openbao 时必须设置 {0}")]
+    MissingOpenBao(&'static str),
+
+    #[error("TGM_OPENBAO_KEY 只允许 1–128 个 ASCII 字母、数字、下划线或连字符")]
+    InvalidOpenBaoKey,
+
+    #[error("TGM_KEK_BACKEND=openbao 时不得设置 AWS KMS 或 env 后端变量")]
+    UnexpectedOpenBaoBackendVariable,
+
+    #[error("TGM_OPENBAO_ADDR 必须是指向本机且无额外路径的 HTTPS URL")]
+    InvalidOpenBaoAddress,
+
+    #[error("TGM_OPENBAO_CACERT 必须用于 HTTPS 服务")]
+    InvalidOpenBaoCaCert,
+
+    #[error("TGM_OPENBAO_KEY_VERSION 必须是正整数")]
+    InvalidOpenBaoKeyVersion,
 
     #[error("TGM_KEK_BACKEND=env 时必须设置 TGM_LOCAL_KEK")]
     MissingLocalKek,
@@ -224,6 +242,13 @@ pub fn allowed(role: Role) -> Vec<&'static str> {
         Role::Rule => {}
     }
     if role.uses_kek() {
+        v.extend_from_slice(&[
+            "TGM_OPENBAO_ADDR",
+            "TGM_OPENBAO_TOKEN",
+            "TGM_OPENBAO_KEY",
+            "TGM_OPENBAO_KEY_VERSION",
+            "TGM_OPENBAO_CACERT",
+        ]);
         v.extend_from_slice(&[
             "AWS_ACCESS_KEY_ID",
             "AWS_SECRET_ACCESS_KEY",
@@ -421,9 +446,141 @@ pub fn check_kek_backend(
             }
             problems
         }
+        Some("openbao") => Vec::new(),
         Some(_) => vec![ConfigProblem::InvalidKekBackend],
         None => Vec::new(),
     }
+}
+
+/// OpenBao KEK 后端相关的环境变量集合，从运行环境或环境文件收集后
+/// 一次性交给检查函数；收成结构体是为了避免长参数列表，检查逻辑不变。
+pub struct OpenBaoBackendEnv<'a> {
+    pub backend: Option<&'a str>,
+    pub addr: Option<&'a str>,
+    pub token: Option<&'a str>,
+    pub key: Option<&'a str>,
+    pub key_version: Option<&'a str>,
+    pub cacert: Option<&'a str>,
+    pub kms_key_arn: Option<&'a str>,
+    pub local_kek: Option<&'a str>,
+    pub kms_endpoint: Option<&'a str>,
+    pub kms_ack: Option<&'a str>,
+    pub imds_disabled: Option<&'a str>,
+    pub present: &'a [&'a str],
+}
+
+pub fn check_openbao_backend(role: Role, env: &OpenBaoBackendEnv<'_>) -> Vec<ConfigProblem> {
+    if !role.uses_kek() {
+        return Vec::new();
+    }
+    let OpenBaoBackendEnv {
+        backend,
+        addr,
+        token,
+        key,
+        key_version,
+        cacert,
+        kms_key_arn,
+        local_kek,
+        kms_endpoint,
+        kms_ack,
+        imds_disabled,
+        present,
+    } = *env;
+    let has_openbao_variable = [addr, token, key, key_version, cacert]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty());
+    if backend != Some("openbao") {
+        return if has_openbao_variable {
+            vec![ConfigProblem::UnexpectedOpenBaoBackendVariable]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut problems = Vec::new();
+    for (name, value) in [
+        ("TGM_OPENBAO_ADDR", addr),
+        ("TGM_OPENBAO_TOKEN", token),
+        ("TGM_OPENBAO_KEY", key),
+        ("TGM_OPENBAO_KEY_VERSION", key_version),
+    ] {
+        if value.is_none_or(str::is_empty) {
+            problems.push(ConfigProblem::MissingOpenBao(name));
+        }
+    }
+    if key.is_some_and(|value| !valid_openbao_key(value)) {
+        problems.push(ConfigProblem::InvalidOpenBaoKey);
+    }
+    if key_version.is_some_and(|value| !value.parse::<u32>().is_ok_and(|version| version > 0)) {
+        problems.push(ConfigProblem::InvalidOpenBaoKeyVersion);
+    }
+    let aws_kms_variable_present = present.iter().any(|name| {
+        matches!(
+            *name,
+            "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "AWS_PROFILE"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_REGION"
+                | "AWS_DEFAULT_REGION"
+                | "AWS_ROLE_ARN"
+                | "AWS_ROLE_SESSION_NAME"
+                | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+                | "AWS_CONTAINER_CREDENTIALS_FULL_URI"
+                | "AWS_CONTAINER_AUTHORIZATION_TOKEN"
+                | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
+                | "AWS_EC2_METADATA_DISABLED"
+                | "AWS_ENDPOINT_URL"
+                | "AWS_ENDPOINT_URL_STS"
+                | "AWS_ENDPOINT_URL_KMS"
+                | "AWS_EC2_METADATA_SERVICE_ENDPOINT"
+                | "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE"
+        )
+    });
+    if aws_kms_variable_present
+        || kms_key_arn.is_some_and(|value| !value.is_empty())
+        || local_kek.is_some_and(|value| !value.is_empty())
+        || kms_endpoint.is_some_and(|value| !value.is_empty())
+        || kms_ack.is_some_and(|value| !value.is_empty())
+        || imds_disabled.is_some_and(|value| !value.is_empty())
+    {
+        problems.push(ConfigProblem::UnexpectedOpenBaoBackendVariable);
+    }
+    if let Some(address) = addr.filter(|value| !value.is_empty()) {
+        let valid = url::Url::parse(address).is_ok_and(|url| {
+            let loopback = match url.host() {
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                Some(url::Host::Domain(_)) | None => false,
+            };
+            url.scheme() == "https"
+                && loopback
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        if !valid {
+            problems.push(ConfigProblem::InvalidOpenBaoAddress);
+        }
+    }
+    if cacert.is_some_and(|value| !value.is_empty() && !std::path::Path::new(value).is_absolute()) {
+        problems.push(ConfigProblem::InvalidOpenBaoCaCert);
+    }
+    problems
+}
+
+fn valid_openbao_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 pub fn check_auth_cleanup(
@@ -650,6 +807,11 @@ fn known_names() -> &'static [&'static str] {
         "TGM_KMS_ENDPOINT",
         "TGM_KMS_ENDPOINT_INSECURE_ACK",
         "TGM_LOCAL_KEK",
+        "TGM_OPENBAO_ADDR",
+        "TGM_OPENBAO_TOKEN",
+        "TGM_OPENBAO_KEY",
+        "TGM_OPENBAO_KEY_VERSION",
+        "TGM_OPENBAO_CACERT",
         "TGM_OIDC_BOT_ID",
         "TGM_OIDC_ALG",
         "TGM_OIDC_REDIRECT_URL",
@@ -793,10 +955,10 @@ mod tests {
         }
     }
     use super::{
-        COMMON, ConfigProblem, G4ScanAction, KMS_ENDPOINT_INSECURE_ACK, Role, check,
-        check_auth_cleanup, check_g4_fingerprint_scan, check_kek_backend, check_platform_cleanup,
-        check_shared_cleanup, check_tenant_cleanup, check_tenant_purge, extra_required,
-        known_names, validate_oidc_alg,
+        COMMON, ConfigProblem, G4ScanAction, KMS_ENDPOINT_INSECURE_ACK, OpenBaoBackendEnv, Role,
+        check, check_auth_cleanup, check_g4_fingerprint_scan, check_kek_backend,
+        check_openbao_backend, check_platform_cleanup, check_shared_cleanup, check_tenant_cleanup,
+        check_tenant_purge, extra_required, known_names, validate_oidc_alg,
     };
     use crate::oidc::OidcSigningAlgorithm;
 
@@ -1532,6 +1694,120 @@ mod tests {
         );
     }
 
+    #[test]
+    fn openbao_backend_requires_https_configuration_and_excludes_other_backends() {
+        let base = OpenBaoBackendEnv {
+            backend: Some("openbao"),
+            addr: Some("https://127.0.0.1:8200/"),
+            token: Some("token"),
+            key: Some("tgm-kek"),
+            key_version: Some("1"),
+            cacert: None,
+            kms_key_arn: None,
+            local_kek: None,
+            kms_endpoint: None,
+            kms_ack: None,
+            imds_disabled: None,
+            present: &[],
+        };
+        assert!(check_openbao_backend(Role::Delivery, &base).is_empty());
+        assert_eq!(
+            check_openbao_backend(
+                Role::Delivery,
+                &OpenBaoBackendEnv {
+                    addr: Some("http://127.0.0.1:8200"),
+                    token: None,
+                    key: None,
+                    key_version: None,
+                    ..base
+                },
+            ),
+            vec![
+                ConfigProblem::MissingOpenBao("TGM_OPENBAO_TOKEN"),
+                ConfigProblem::MissingOpenBao("TGM_OPENBAO_KEY"),
+                ConfigProblem::MissingOpenBao("TGM_OPENBAO_KEY_VERSION"),
+                ConfigProblem::InvalidOpenBaoAddress,
+            ]
+        );
+        assert_eq!(
+            check_openbao_backend(
+                Role::Delivery,
+                &OpenBaoBackendEnv {
+                    key: Some("../tgm-kek"),
+                    ..base
+                },
+            ),
+            vec![ConfigProblem::InvalidOpenBaoKey]
+        );
+        assert_eq!(
+            check_openbao_backend(
+                Role::Delivery,
+                &OpenBaoBackendEnv {
+                    key_version: Some("0"),
+                    ..base
+                },
+            ),
+            vec![ConfigProblem::InvalidOpenBaoKeyVersion]
+        );
+        assert_eq!(
+            check_openbao_backend(
+                Role::Delivery,
+                &OpenBaoBackendEnv {
+                    addr: Some("https://bao.internal:8200"),
+                    ..base
+                },
+            ),
+            vec![ConfigProblem::InvalidOpenBaoAddress]
+        );
+        assert_eq!(
+            check_openbao_backend(
+                Role::ControlPlane,
+                &OpenBaoBackendEnv {
+                    kms_key_arn: Some("arn:aws:kms:eu-west-1:123456789012:key/example"),
+                    ..base
+                },
+            ),
+            vec![ConfigProblem::UnexpectedOpenBaoBackendVariable]
+        );
+        assert!(
+            check_openbao_backend(
+                Role::Rule,
+                &OpenBaoBackendEnv {
+                    addr: None,
+                    token: None,
+                    key: None,
+                    key_version: None,
+                    ..base
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            check_openbao_backend(
+                Role::Delivery,
+                &OpenBaoBackendEnv {
+                    backend: Some("kms"),
+                    addr: None,
+                    token: Some("leaked-token"),
+                    key: None,
+                    key_version: None,
+                    imds_disabled: IMDS_OFF,
+                    ..base
+                },
+            ),
+            vec![ConfigProblem::UnexpectedOpenBaoBackendVariable]
+        );
+        assert_eq!(
+            check_openbao_backend(
+                Role::Delivery,
+                &OpenBaoBackendEnv {
+                    present: &["AWS_ACCESS_KEY_ID"],
+                    ..base
+                },
+            ),
+            vec![ConfigProblem::UnexpectedOpenBaoBackendVariable]
+        );
+    }
     #[test]
     fn aws_session_credentials_are_allowed_for_kms_roles() {
         for role in [Role::BotGateway, Role::MtprotoWorker, Role::Delivery] {
