@@ -13,7 +13,11 @@ pub struct KmsKek {
 impl KmsKek {
     pub async fn from_arn(key_arn: &str) -> Result<Self, KekError> {
         let shared_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-        let client = client_from_shared_config(&shared_config, key_arn)?;
+        let override_endpoint = std::env::var("TGM_KMS_ENDPOINT")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let client =
+            client_from_shared_config(&shared_config, key_arn, override_endpoint.as_deref())?;
         Ok(Self {
             client,
             key_arn: key_arn.to_owned(),
@@ -33,13 +37,19 @@ impl KmsKek {
 fn client_from_shared_config(
     shared_config: &aws_config::SdkConfig,
     key_arn: &str,
+    endpoint_override: Option<&str>,
 ) -> Result<Client, KekError> {
     let (_, region) = key_arn_parts(key_arn).ok_or(KekError::Crypto)?;
-    let config = aws_sdk_kms::config::Builder::from(shared_config)
-        .region(Region::new(region.to_owned()))
-        .endpoint_resolver(RegionalKmsEndpointResolver)
-        .build();
-    Ok(Client::from_conf(config))
+    let mut config =
+        aws_sdk_kms::config::Builder::from(shared_config).region(Region::new(region.to_owned()));
+    // 未显式覆盖时维持 RegionalKmsEndpointResolver：它丢弃一切自定义
+    // endpoint，防配置劫持。覆盖只来自 TGM_KMS_ENDPOINT，而该变量在
+    // production 下要过确认值这道关（提案 KEK-selfhosted-compat §3.1）。
+    config = match endpoint_override {
+        Some(endpoint) => config.endpoint_url(endpoint),
+        None => config.endpoint_resolver(RegionalKmsEndpointResolver),
+    };
+    Ok(Client::from_conf(config.build()))
 }
 
 #[derive(Debug)]
@@ -300,7 +310,7 @@ mod tests {
                 });
             }
             let shared_config = config_builder.build();
-            let client = client_from_shared_config(&shared_config, KEY_ARN)
+            let client = client_from_shared_config(&shared_config, KEY_ARN, None)
                 .expect("创建生产配置 KMS 客户端失败");
             let requests = Arc::new(Mutex::new(Vec::new()));
             let client = aws_sdk_kms::Client::from_conf(
@@ -410,6 +420,48 @@ mod tests {
         let credentials = result.expect("credential_process 未生效");
         assert_eq!(credentials.access_key_id(), "ASIAPROCESSTEST");
         assert_eq!(credentials.session_token(), Some("t"));
+    }
+
+    #[tokio::test]
+    async fn explicit_endpoint_override_reaches_the_configured_address() {
+        let shared_config = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_kms::config::SharedCredentialsProvider::new(
+                Credentials::new(
+                    "test-access-key",
+                    "test-secret-key",
+                    None,
+                    None,
+                    "kms-kek-test",
+                ),
+            ))
+            // 即使共享配置里塞了攻击者地址，显式覆盖也只认自己的参数。
+            .endpoint_url("https://attacker.invalid/from-shared-config")
+            .build();
+        let client =
+            client_from_shared_config(&shared_config, KEY_ARN, Some("http://127.0.0.1:4599"))
+                .expect("创建带 endpoint 覆盖的 KMS 客户端失败");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = aws_sdk_kms::Client::from_conf(
+            client
+                .config()
+                .to_builder()
+                .http_client(RequestCapture(Arc::clone(&requests)))
+                .retry_config(
+                    aws_sdk_kms::config::retry::RetryConfig::standard().with_max_attempts(1),
+                )
+                .build(),
+        );
+        client
+            .encrypt()
+            .key_id(KEY_ARN)
+            .plaintext(aws_sdk_kms::primitives::Blob::new(vec![0x5a; DEK_LEN]))
+            .send()
+            .await
+            .expect("mock KMS Encrypt 失败");
+        let requests = requests.lock().expect("读取 mock 请求失败");
+        assert_eq!(requests.as_slice(), ["http://127.0.0.1:4599/"]);
     }
 
     #[tokio::test]

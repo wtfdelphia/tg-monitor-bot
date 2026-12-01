@@ -2,7 +2,7 @@
 
 任务 id：`KEK-selfhosted-compat`。
 
-状态：待批准。本文件只提案，不实施。
+状态：维护人于 2026-12-01 批准（PR #154 合入后「批准 开始实现」）。过渡方案（§3.1）按本节顺序先实施。
 
 ## 一、背景与缺口
 
@@ -61,7 +61,21 @@
 - 集成：local-kms 容器上四角色 `--check-config` 与启动自测通过；OpenBao 容器上同样路径通过，并验证一次密文从 local-kms 重包到 OpenBao 后可解。
 - 卡口：`scripts/ai-driver/ai-gates.sh` 全量。触及 `config.rs` 的必填/白名单逻辑属于配置安全面，实现前以本提案获批为准。
 
-## 六、批准后的顺序
+## 六、实施记录
+
+### 6.1 过渡方案（2026-12-01）
+
+`TGM_KMS_ENDPOINT` 覆盖已落地：
+
+- `KmsKek::from_arn` 只在该变量非空时把 SDK endpoint 指到给定地址；为空时 `RegionalKmsEndpointResolver` 的行为与测试保持原样。
+- `check_kek_backend` 增加 endpoint 与确认值参数：production 下设置了 endpoint 但 `TGM_KMS_ENDPOINT_INSECURE_ACK` 不是逐字的 `local-dev-only` 时拒绝启动；development 不要求确认；空值等于没设。
+- 两个变量登记进 `known_names` 与 KEK 角色的 `allowed` 集，`--check-config` 与启动预检都传给检查。
+- 测试：配置侧覆盖确认值的四种情况；客户端侧断言覆盖地址确实收到 Encrypt 请求，且共享配置里的其他 endpoint 不生效。
+
+使用该覆盖的部署必须在证据中标明 `key_service=local-kms; not-production-grade`，不得放入真实租户凭据。正式方案（§3.2 OpenBao）尚未实施。
+
+## 七、批准后的顺序
+
 
 1. 过渡方案（3.1）先落地，登记系统用 local-kms 把四角色与指标路径跑通，证据标明非生产级。
 2. 正式方案（3.2）随后落地，同机 OpenBao 替换 local-kms，密文重包，撤掉 insecure ack。

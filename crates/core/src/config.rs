@@ -66,6 +66,14 @@ pub enum ConfigProblem {
     #[error("TGM_KEK_BACKEND=kms 时必须设置 AWS_EC2_METADATA_DISABLED=true（见 eng/01 §二）")]
     AwsImdsNotDisabled,
 
+    /// 提案 KEK-selfhosted-compat §3.1：自定义 KMS endpoint 只给 local-kms 这类
+    /// 非生产级模拟器用。production 下必须显式承认，否则抄错的环境文件会把
+    /// 真实凭据的信封密钥交给伪造的 endpoint。
+    #[error(
+        "production 下设置 TGM_KMS_ENDPOINT 必须同时设置          TGM_KMS_ENDPOINT_INSECURE_ACK=local-dev-only（该 endpoint 不是生产级密钥服务）"
+    )]
+    KmsEndpointOverrideNotAcknowledged,
+
     /// `TGM_PROFILE` 缺失。它本可以走 `Missing`，但单独一条是因为它的**后果**
     /// 不同：profile 定不下来时 §4.5 那条判不了（见 `check` 里对 `None` 的处理），
     /// 所以这一条同时是「本轮有一条检查没跑」的记号。
@@ -181,6 +189,11 @@ fn extra_required(role: Role) -> &'static [&'static str] {
 
 /// 这个角色**允许**出现的项。不在这里面的都算多配（§4.1）。
 ///
+/// production 下启用 `TGM_KMS_ENDPOINT` 时必须逐字匹配的确认值。
+/// 字面量要出现在环境文件里，让「非生产级密钥服务」这件事看得见。
+/// 见提案 KEK-selfhosted-compat §3.1。
+pub const KMS_ENDPOINT_INSECURE_ACK: &str = "local-dev-only";
+
 /// 与必填集的差集是「可选项」：`TGM_LISTEN_ADDR`（有默认值）、
 /// `TGM_KMS_KEY_ARN` / `TGM_LOCAL_KEK`（取决于 `TGM_KEK_BACKEND`）、
 /// 以及 `RUST_LOG` 和 AWS 那两个。
@@ -228,6 +241,9 @@ pub fn allowed(role: Role) -> Vec<&'static str> {
             "AWS_CONTAINER_AUTHORIZATION_TOKEN",
             "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
             "AWS_EC2_METADATA_DISABLED",
+            // 提案 KEK-selfhosted-compat §3.1：只对 KEK 角色有意义。
+            "TGM_KMS_ENDPOINT",
+            "TGM_KMS_ENDPOINT_INSECURE_ACK",
         ]);
     }
     v
@@ -366,6 +382,9 @@ pub fn check_kek_backend(
     kms_key_arn: Option<&str>,
     local_kek: Option<&str>,
     imds_disabled: Option<&str>,
+    kms_endpoint: Option<&str>,
+    kms_endpoint_ack: Option<&str>,
+    raw_profile: Option<&str>,
 ) -> Vec<ConfigProblem> {
     if !role.uses_kek() {
         return Vec::new();
@@ -382,6 +401,13 @@ pub fn check_kek_backend(
             }
             if !imds_disabled.is_some_and(|value| value.eq_ignore_ascii_case("true")) {
                 problems.push(ConfigProblem::AwsImdsNotDisabled);
+            }
+            // 空值等于没设：只有真正指向某个地址时才要求确认。
+            if kms_endpoint.is_some_and(|value| !value.is_empty())
+                && raw_profile == Some("production")
+                && kms_endpoint_ack != Some(KMS_ENDPOINT_INSECURE_ACK)
+            {
+                problems.push(ConfigProblem::KmsEndpointOverrideNotAcknowledged);
             }
             problems
         }
@@ -621,6 +647,8 @@ fn known_names() -> &'static [&'static str] {
         "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
         "TGM_KEK_BACKEND",
         "TGM_KMS_KEY_ARN",
+        "TGM_KMS_ENDPOINT",
+        "TGM_KMS_ENDPOINT_INSECURE_ACK",
         "TGM_LOCAL_KEK",
         "TGM_OIDC_BOT_ID",
         "TGM_OIDC_ALG",
@@ -765,9 +793,10 @@ mod tests {
         }
     }
     use super::{
-        COMMON, ConfigProblem, G4ScanAction, Role, check, check_auth_cleanup,
-        check_g4_fingerprint_scan, check_kek_backend, check_platform_cleanup, check_shared_cleanup,
-        check_tenant_cleanup, check_tenant_purge, extra_required, known_names, validate_oidc_alg,
+        COMMON, ConfigProblem, G4ScanAction, KMS_ENDPOINT_INSECURE_ACK, Role, check,
+        check_auth_cleanup, check_g4_fingerprint_scan, check_kek_backend, check_platform_cleanup,
+        check_shared_cleanup, check_tenant_cleanup, check_tenant_purge, extra_required,
+        known_names, validate_oidc_alg,
     };
     use crate::oidc::OidcSigningAlgorithm;
 
@@ -1208,10 +1237,31 @@ mod tests {
     fn control_plane_kms_backend_is_checked() {
         const ARN: Option<&str> = Some("arn:aws:kms:eu-west-1:123456789012:key/example");
         assert_eq!(
-            check_kek_backend(Role::ControlPlane, Some("kms"), ARN, None, None),
+            check_kek_backend(
+                Role::ControlPlane,
+                Some("kms"),
+                ARN,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             vec![ConfigProblem::AwsImdsNotDisabled]
         );
-        assert!(check_kek_backend(Role::Fanout, Some("kms"), None, None, None).is_empty());
+        assert!(
+            check_kek_backend(
+                Role::Fanout,
+                Some("kms"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_empty()
+        );
     }
 
     const IMDS_OFF: Option<&str> = Some("true");
@@ -1221,22 +1271,126 @@ mod tests {
         const ARN: Option<&str> = Some("arn:aws:kms:eu-west-1:123456789012:key/example");
         for value in [None, Some(""), Some("false"), Some("1")] {
             assert_eq!(
-                check_kek_backend(Role::Delivery, Some("kms"), ARN, None, value),
+                check_kek_backend(
+                    Role::Delivery,
+                    Some("kms"),
+                    ARN,
+                    None,
+                    value,
+                    None,
+                    None,
+                    None
+                ),
                 vec![ConfigProblem::AwsImdsNotDisabled],
                 "AWS_EC2_METADATA_DISABLED={value:?} 不该放行"
             );
         }
-        assert!(check_kek_backend(Role::Delivery, Some("kms"), ARN, None, Some("TRUE")).is_empty());
+        assert!(
+            check_kek_backend(
+                Role::Delivery,
+                Some("kms"),
+                ARN,
+                None,
+                Some("TRUE"),
+                None,
+                None,
+                None
+            )
+            .is_empty()
+        );
         assert!(
             check_kek_backend(
                 Role::Delivery,
                 Some("env"),
                 None,
                 Some("local-secret"),
+                None,
+                None,
+                None,
                 None
             )
             .is_empty(),
             "env 后端不经过 AWS 凭据链，不该要求禁用 IMDS"
+        );
+    }
+
+    #[test]
+    fn kms_endpoint_override_requires_acknowledgement_in_production() {
+        let arn = Some("arn:aws:kms:eu-west-1:123456789012:key/example");
+        let endpoint = Some("http://127.0.0.1:4599");
+        // development 不要求确认：过渡环境的默认档。
+        assert!(
+            check_kek_backend(
+                Role::Delivery,
+                Some("kms"),
+                arn,
+                None,
+                Some("true"),
+                endpoint,
+                None,
+                Some("development"),
+            )
+            .is_empty()
+        );
+        // production 下没确认、确认值写错，都拒绝。
+        for ack in [None, Some("yes"), Some("LOCAL-DEV-ONLY")] {
+            assert_eq!(
+                check_kek_backend(
+                    Role::Delivery,
+                    Some("kms"),
+                    arn,
+                    None,
+                    Some("true"),
+                    endpoint,
+                    ack,
+                    Some("production"),
+                ),
+                vec![ConfigProblem::KmsEndpointOverrideNotAcknowledged]
+            );
+        }
+        // 逐字匹配才放行。
+        assert!(
+            check_kek_backend(
+                Role::Delivery,
+                Some("kms"),
+                arn,
+                None,
+                Some("true"),
+                endpoint,
+                Some(KMS_ENDPOINT_INSECURE_ACK),
+                Some("production"),
+            )
+            .is_empty()
+        );
+        // 没设 endpoint（含空串）时不要求确认，真实 AWS 路径不受影响。
+        for unset in [None, Some("")] {
+            assert!(
+                check_kek_backend(
+                    Role::Delivery,
+                    Some("kms"),
+                    arn,
+                    None,
+                    Some("true"),
+                    unset,
+                    None,
+                    Some("production"),
+                )
+                .is_empty()
+            );
+        }
+        // 不使用 KEK 的角色整条检查跳过。
+        assert!(
+            check_kek_backend(
+                Role::Rule,
+                Some("kms"),
+                None,
+                None,
+                None,
+                endpoint,
+                None,
+                Some("production"),
+            )
+            .is_empty()
         );
     }
 
@@ -1278,7 +1432,16 @@ mod tests {
     #[test]
     fn kms_backend_requires_arn_and_excludes_local_key() {
         assert_eq!(
-            check_kek_backend(Role::Delivery, Some("kms"), None, None, IMDS_OFF),
+            check_kek_backend(
+                Role::Delivery,
+                Some("kms"),
+                None,
+                None,
+                IMDS_OFF,
+                None,
+                None,
+                None
+            ),
             vec![ConfigProblem::MissingKmsKeyArn]
         );
         assert_eq!(
@@ -1287,7 +1450,10 @@ mod tests {
                 Some("kms"),
                 Some("arn:aws:kms:eu-west-1:123456789012:key/example"),
                 Some("local-secret"),
-                IMDS_OFF
+                IMDS_OFF,
+                None,
+                None,
+                None
             ),
             vec![ConfigProblem::UnexpectedLocalKek]
         );
@@ -1297,7 +1463,10 @@ mod tests {
                 Some("kms"),
                 Some("arn:aws:kms:eu-west-1:123456789012:key/example"),
                 None,
-                IMDS_OFF
+                IMDS_OFF,
+                None,
+                None,
+                None
             )
             .is_empty()
         );
@@ -1306,7 +1475,16 @@ mod tests {
     #[test]
     fn env_backend_requires_local_key_and_excludes_kms_arn() {
         assert_eq!(
-            check_kek_backend(Role::Delivery, Some("env"), None, None, None),
+            check_kek_backend(
+                Role::Delivery,
+                Some("env"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             vec![ConfigProblem::MissingLocalKek]
         );
         assert_eq!(
@@ -1315,7 +1493,10 @@ mod tests {
                 Some("env"),
                 Some("arn:aws:kms:eu-west-1:123456789012:key/example"),
                 Some("local-secret"),
-                IMDS_OFF
+                IMDS_OFF,
+                None,
+                None,
+                None
             ),
             vec![ConfigProblem::UnexpectedKmsKeyArn]
         );
@@ -1324,10 +1505,31 @@ mod tests {
     #[test]
     fn rejects_unknown_kek_backend_and_ignores_roles_without_kek() {
         assert_eq!(
-            check_kek_backend(Role::Delivery, Some("other"), None, None, None),
+            check_kek_backend(
+                Role::Delivery,
+                Some("other"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             vec![ConfigProblem::InvalidKekBackend]
         );
-        assert!(check_kek_backend(Role::Rule, Some("kms"), None, None, IMDS_OFF).is_empty());
+        assert!(
+            check_kek_backend(
+                Role::Rule,
+                Some("kms"),
+                None,
+                None,
+                IMDS_OFF,
+                None,
+                None,
+                None
+            )
+            .is_empty()
+        );
     }
 
     #[test]

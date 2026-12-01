@@ -990,12 +990,19 @@ async fn preflight(role: &Role) -> anyhow::Result<tgm_core::profile::Profile> {
         .ok()
         .filter(|value| !value.is_empty());
     let imds_disabled = std::env::var("AWS_EC2_METADATA_DISABLED").ok();
+    let kms_endpoint = std::env::var("TGM_KMS_ENDPOINT")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let kms_endpoint_ack = std::env::var("TGM_KMS_ENDPOINT_INSECURE_ACK").ok();
     problems.extend(tgm_core::config::check_kek_backend(
         core_role,
         kek_backend.as_deref(),
         kms_key_arn.as_deref(),
         local_kek.as_deref(),
         imds_disabled.as_deref(),
+        kms_endpoint.as_deref(),
+        kms_endpoint_ack.as_deref(),
+        raw_profile.as_deref(),
     ));
     if !problems.is_empty() {
         // 一次性打印，不 `?` 在第一条上 —— §四 的元规则。
