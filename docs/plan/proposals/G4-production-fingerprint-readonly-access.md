@@ -83,3 +83,48 @@ path: ok
 gates: pass
 escalation: docs/plan/proposals/G4-production-fingerprint-readonly-access.md
 ```
+## 实施记录（2026-11-30 / 2026-12-01）：content_hash 字段边界修复与合成闭环演练
+
+2026-11-30 发现既有签名候选 `0.1.0-candidate.45935022008.1.0107ba04500e`
+的裁剪实现读取并复制了授权明确禁止的 `content_hash`，不符合 §三 的字段
+白名单与授权模板的 `forbidden_output`。修复以 PR #149 合入 `dev`（squash
+提交 `d0d0cfdfee5a90abdfc2507fd6d0612f80c84186`）：`run_trim` 的
+`canonical_events` 查询与 `TRIM_TABLE_DDLS` 均排除该列；集成测试以列权限
+受限的裁剪源角色断言其无 `content_hash` 的 `SELECT` 权限，并断言裁剪副本
+不含该列。合并前完整本地门禁 13 项通过；合并后 dev push CI `46444235692`
+成功。旧候选自此不得用于 trim/scan。
+
+含修复的新候选 `0.1.0-candidate.46446056896.1.d0d0cfdfee5a`（tag
+`candidate-46446056896-a1-d0d0cfdfee5a`）通过 Rocky 9.8 六角色非生产验收与
+CentOS 7 负向预检（记录见 `docs/plan/evidence/G3-G5当前出口复核-2026-11-24.md` §十），
+可作为后续获批隔离裁剪/扫描的二进制来源。
+
+2026-12-01 在 Rocky 9.8 隔离目标机上以**全合成数据**对该候选的
+`trim|scan|destroy` 完成闭环演练（批准引用 `G4-FP-SYNTHETIC-DRILL-20261201-01`，
+演练专用，非生产授权）：
+
+- 源库按生产最小列同形装配（三张甲类表租户隔离 RLS；`canonical_events`
+  保留 `content_hash` 列以验证字段边界），裁剪源角色只拿最小列级
+  `SELECT`（不含 `content_hash`）；
+- 六条 `SENT` 记录覆盖全部六种扫描分类分支，另以窗口外过期记录与
+  `CLAIMED` 记录验证过滤；结果与预期逐项一致：`scanned=6 matched=2
+  mismatched=1 not_recomputable_no_task=1 not_recomputable_missing_source=1
+  not_recomputable_scrubbed=1`；
+- 裁剪副本断言 `content_hash` 列不存在；范围标记与请求一致；
+- 四项负向用例全部按设计拒绝（重复裁剪、超级用户直扫、扫描角色销毁、
+  二次销毁与销毁后扫描）；
+- 演练后合成库、角色、容器、网络与临时目录全部销毁。
+
+```text
+g4_synthetic_drill=pass-synthetic-not-production
+g4_synthetic_drill_log_sha256=0ad11c790d73dc4855e6101c0522ee13d7215f7fe3e2e73ddca706fc68190107
+content_hash_fix=merged-PR-149-d0d0cfd
+eligible_binary=0.1.0-candidate.46446056896.1.d0d0cfdfee5a
+production_backup_read=not-run
+production_scan=not-run
+G4=not-passed
+```
+
+该演练不产生生产扫描结果，不改变 §四 审批分界：生产备份读取、隔离恢复与
+生产范围扫描仍各自需要独立授权；FloodWait 继续被动等待，保持
+`partial/not-run`。
