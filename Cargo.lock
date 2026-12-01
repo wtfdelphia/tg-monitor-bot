@@ -3519,7 +3519,10 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "aws-types",
+ "base64 0.23.1",
  "clap",
+ "reqwest",
+ "serde",
  "serde_json",
  "sqlx",
  "tgm-app",
@@ -3527,6 +3530,7 @@ dependencies = [
  "tgm-db",
  "tokio",
  "tracing",
+ "url",
  "zeroize",
 ]
 
@@ -3577,6 +3581,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 

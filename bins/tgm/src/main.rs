@@ -14,6 +14,7 @@ use tokio::sync::watch;
 
 mod kms_kek;
 mod native_config;
+mod openbao_kek;
 
 #[derive(Parser)]
 #[command(name = "tgm", version, about = "Telegram 多租户内容监控与分发平台")]
@@ -235,7 +236,29 @@ async fn build_kek(
                 .map_err(|_| anyhow::anyhow!("KMS KEK 初始化失败"))?;
             Ok(Arc::new(kek))
         }
-        _ => anyhow::bail!("TGM_KEK_BACKEND 只接受 kms 或 env"),
+        Ok("openbao") => {
+            let addr = std::env::var("TGM_OPENBAO_ADDR")
+                .map_err(|_| anyhow::anyhow!("TGM_OPENBAO_ADDR 缺失 —— 预检本该拦住"))?;
+            let token = std::env::var("TGM_OPENBAO_TOKEN")
+                .map_err(|_| anyhow::anyhow!("TGM_OPENBAO_TOKEN 缺失 —— 预检本该拦住"))?;
+            let key = std::env::var("TGM_OPENBAO_KEY")
+                .map_err(|_| anyhow::anyhow!("TGM_OPENBAO_KEY 缺失 —— 预检本该拦住"))?;
+            let key_version = std::env::var("TGM_OPENBAO_KEY_VERSION")
+                .map_err(|_| anyhow::anyhow!("TGM_OPENBAO_KEY_VERSION 缺失 —— 预检本该拦住"))?
+                .parse::<u32>()
+                .map_err(|_| anyhow::anyhow!("TGM_OPENBAO_KEY_VERSION 必须是正整数"))?;
+            let cacert = std::env::var("TGM_OPENBAO_CACERT")
+                .ok()
+                .filter(|s| !s.is_empty());
+            Ok(Arc::new(openbao_kek::OpenBaoKek::new(
+                &addr,
+                token,
+                &key,
+                key_version,
+                cacert.as_deref(),
+            )?))
+        }
+        _ => anyhow::bail!("TGM_KEK_BACKEND 只接受 kms、openbao 或 env"),
     }
 }
 
@@ -1004,12 +1027,42 @@ async fn preflight(role: &Role) -> anyhow::Result<tgm_core::profile::Profile> {
         kms_endpoint_ack.as_deref(),
         raw_profile.as_deref(),
     ));
+    let openbao_addr = std::env::var("TGM_OPENBAO_ADDR").ok();
+    let openbao_token = std::env::var("TGM_OPENBAO_TOKEN").ok();
+    let openbao_key = std::env::var("TGM_OPENBAO_KEY").ok();
+    let openbao_key_version = std::env::var("TGM_OPENBAO_KEY_VERSION").ok();
+    let openbao_cacert = std::env::var("TGM_OPENBAO_CACERT").ok();
+    let openbao_env = tgm_core::config::OpenBaoBackendEnv {
+        backend: kek_backend.as_deref(),
+        addr: openbao_addr.as_deref(),
+        token: openbao_token.as_deref(),
+        key: openbao_key.as_deref(),
+        key_version: openbao_key_version.as_deref(),
+        cacert: openbao_cacert.as_deref(),
+        kms_key_arn: kms_key_arn.as_deref(),
+        local_kek: local_kek.as_deref(),
+        kms_endpoint: kms_endpoint.as_deref(),
+        kms_ack: kms_endpoint_ack.as_deref(),
+        imds_disabled: imds_disabled.as_deref(),
+        present: &borrowed,
+    };
+    problems.extend(tgm_core::config::check_openbao_backend(
+        core_role,
+        &openbao_env,
+    ));
     if !problems.is_empty() {
         // 一次性打印，不 `?` 在第一条上 —— §四 的元规则。
         for p in &problems {
             eprintln!("tgm: 配置错误：{p}");
         }
         anyhow::bail!("{} 项配置错误（见上），拒绝启动", problems.len());
+    }
+    if let Some(cacert) = std::env::var("TGM_OPENBAO_CACERT")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        openbao_kek::OpenBaoKek::validate_ca_cert(&cacert)
+            .map_err(|_| anyhow::anyhow!("OpenBao CA 文件无效或权限过宽；变量值不会输出"))?;
     }
 
     // 到这里 profile 一定是合法的（上面那两条 problem 会先让我们退出），
@@ -1058,13 +1111,18 @@ async fn preflight(role: &Role) -> anyhow::Result<tgm_core::profile::Profile> {
     // env 下 EnvKek 对称、必然解得开，只验 wrap（ADR-0012 已接受的本地差距）。
     let control_plane = matches!(core_role, CoreRole::ControlPlane);
     match std::env::var("TGM_KEK_BACKEND").as_deref() {
-        Ok(backend @ ("env" | "kms")) => {
+        Ok(backend @ ("env" | "kms" | "openbao")) => {
             let kek = build_kek(profile).await?;
             if control_plane && backend == "kms" {
                 tgm_core::kek::encrypt_only_self_test(kek.as_ref())
                     .await
                     .map_err(|error| anyhow::anyhow!("KMS KEK encrypt-only 自测失败：{error}"))?;
                 eprintln!("tgm: KEK encrypt-only 自测通过：backend=kms（Decrypt 已被拒）");
+            } else if control_plane && backend == "openbao" {
+                tgm_core::kek::encrypt_only_self_test(kek.as_ref())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("OpenBao KEK encrypt-only 自测失败"))?;
+                eprintln!("tgm: KEK encrypt-only 自测通过：backend=openbao");
             } else if control_plane {
                 kek.wrap(
                     &tgm_core::secret::Secret::new([0x5a; tgm_core::kek::DEK_LEN]),
@@ -1084,7 +1142,7 @@ async fn preflight(role: &Role) -> anyhow::Result<tgm_core::profile::Profile> {
                 eprintln!("tgm: KEK 往返自测通过：kek_id={}", kek.kek_id());
             }
         }
-        Ok(other) => anyhow::bail!("TGM_KEK_BACKEND 只接受 kms 或 env，收到 {other:?}"),
+        Ok(other) => anyhow::bail!("TGM_KEK_BACKEND 只接受 kms、openbao 或 env，收到 {other:?}"),
         // 不配这个变量的角色（fanout / rule）就不该做 KEK 自测。
         // 该配却没配的情况由上面的 §4.1 检查拦。
         Err(_) => {}

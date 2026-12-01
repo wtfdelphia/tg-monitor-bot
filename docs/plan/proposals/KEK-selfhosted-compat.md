@@ -39,13 +39,13 @@
 新增 `TGM_KEK_BACKEND=openbao`：
 
 - 新类型 `OpenBaoKek` 放在 `bins/tgm`（与 `KmsKek` 同层），实现 `Kek`：`wrap` 对应 Transit `encrypt`，`unwrap` 对应 `decrypt`，`KekContext` 作为 Transit 的 `context`（base64）传入，保证密文绑定租户与身份；`kek_id` 取 key 名加版本。
-- 配置项：`TGM_OPENBAO_ADDR`（如 `https://127.0.0.1:8200`）、`TGM_OPENBAO_TOKEN`（仅 `update` 权限的 transit 专用 token，0600 环境文件）、`TGM_OPENBAO_KEY`（transit key 名）。TLS 校验默认开启；自签证书只接受显式 `TGM_OPENBAO_CACERT` 路径，不提供跳过校验的开关。
-- production 下三个变量全为必填，缺任一项拒绝启动；`env` 后端的 production 拒绝保持不变。
+- 配置项：`TGM_OPENBAO_ADDR`（如 `https://127.0.0.1:8200`）、角色专用 `TGM_OPENBAO_TOKEN`、`TGM_OPENBAO_KEY` 和固定加密代次的 `TGM_OPENBAO_KEY_VERSION`；自签证书只接受显式 `TGM_OPENBAO_CACERT` 路径。TLS 校验默认开启，不提供跳过校验的开关。
+- 四个变量在 production 下必填，缺任一项拒绝启动；`control-plane` 只获得 Transit encrypt 权限，另外三个角色按需获得 encrypt/decrypt；`env` 后端的 production 拒绝保持不变。
 - OpenBao 本身以单实例部署在同一虚拟机，transit key 为 `convergent-encryption` 关闭的默认 AES-GCM，密钥明文不落盘。部署步骤与 systemd unit 进 `docs/design/ops/`，不进应用仓库的运行路径。
 
 ### 3.3 兼容关系
 
-两个方案共用同一把数据库与同一套 `identity_secrets` 行格式，按 `kek_id` 区分密文来源（ADR-0011 的轮换形状）。从 local-kms 过渡到 OpenBao 时，存量密文用旧后端解开、用新后端重包，不需要停机迁移方案（租户数少时逐把重包即可）。两者不互相依赖：只批过渡方案时正式方案不动，反之亦然。
+两个方案共用同一套 `identity_secrets` 行格式，按 `kek_id` 区分密文来源。当前读取实现只接受与运行后端完全相同的 `kek_id`，不支持多 KEK 并存或自动重包；从 local-kms/KMS 迁移到 OpenBao 前，必须单独实现并批准逐行重包、失败恢复和回滚流程。在此之前，不得把已有身份直接切到新 key/version，也不得把该路径称为可无停机迁移。两种后端在代码中可分别配置，但存量密文迁移仍未完成。
 
 ## 四、不做什么
 
@@ -58,7 +58,8 @@
 
 - 配置单测：未设 `TGM_KMS_ENDPOINT` 时 endpoint 解析与现有测试一致；production 下缺 `TGM_KMS_ENDPOINT_INSECURE_ACK` 拒绝启动；ack 值不匹配拒绝。
 - `OpenBaoKek` 单测：用桩 HTTP 服务验证 wrap/unwrap 往返、context 不匹配时解密失败、错误响应不含 token 与明文。
-- 集成：local-kms 容器上四角色 `--check-config` 与启动自测通过；OpenBao 容器上同样路径通过，并验证一次密文从 local-kms 重包到 OpenBao 后可解。
+- Rocky 9.8 隔离验收：OpenBao 2.7.3 dev-mode 临时实例仅绑定 `127.0.0.1`；四个角色分别使用短期 token，通过真实 Transit 调用。control-plane encrypt-only 自测通过，其余角色通过 wrap/unwrap 和错误 context 拒绝。
+- 本轮未测试生产 OpenBao 部署、seal/share 保管、持久存储/备份恢复、审计留存、生产服务切换，也未实现或验证 local-kms/KMS 存量密文重包；隔离 dev-mode 结果不构成生产就绪证据。
 - 卡口：`scripts/ai-driver/ai-gates.sh` 全量。触及 `config.rs` 的必填/白名单逻辑属于配置安全面，实现前以本提案获批为准。
 
 ## 六、实施记录
@@ -73,6 +74,13 @@
 - 测试：配置侧覆盖确认值的四种情况；客户端侧断言覆盖地址确实收到 Encrypt 请求，且共享配置里的其他 endpoint 不生效。
 
 使用该覆盖的部署必须在证据中标明 `key_service=local-kms; not-production-grade`，不得放入真实租户凭据。正式方案（§3.2 OpenBao）尚未实施。
+
+### 6.2 OpenBao 后端（2026-12-01）
+
+- `OpenBaoKek` 已接入 `TGM_KEK_BACKEND=openbao`；TLS 默认验证、CA 文件检查、回环地址限制、角色配置白名单、固定 key version 和脱敏 Transit 错误均已实现。
+- Transit key 必须启用 `derived=true` 且 `convergent_encryption=false`；control-plane 与三个解密角色使用独立 token，权限按 encrypt-only / encrypt+decrypt 分开。
+- Rocky Linux 9.8（glibc 2.34）上使用临时 OpenBao 2.7.3 dev-mode 容器完成四角色真实 Transit 测试；容器只绑定 `127.0.0.1:18200`，测试数据未连接数据库、未使用租户凭据。四个角色均通过；control-plane decrypt 被拒的启动自测通过；其他角色的往返和错误 context 拒绝通过。
+- 本次验收不代表生产部署已就绪。OpenBao 持久化、正式 seal 运维、审计/备份恢复和生产启用未验；已有 KEK 密文重包工具、失败恢复和回滚路径未实现，切换已有身份前必须先完成这些工作。
 
 ## 七、批准后的顺序
 
