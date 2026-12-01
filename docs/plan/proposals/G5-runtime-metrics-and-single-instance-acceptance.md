@@ -172,3 +172,23 @@ path: ok
 gates: candidate-target-acceptance
 escalation: -
 ```
+## 十、新候选目标机复验（2026-11-30）
+
+含 G4 `content_hash` 修复的候选 `0.1.0-candidate.46446056896.1.d0d0cfdfee5a`
+（tag `candidate-46446056896-a1-d0d0cfdfee5a`，来源 `d0d0cfd`）在 Rocky 9.8
+目标 `172.20.44.131:22` 再次完成隔离运行时验收：签名、provenance、二进制、
+原生预检、六角色全生命周期与 `journal_redaction` 全部通过。临时 Compose
+项目已清理。结果不超出第九节的判据边界：它覆盖同一 user manager 下六角色
+临时 unit 的运行时行为，不扩大为 unit 外任意进程的单实例保证。
+
+CentOS 7.9 目标对同一候选维持 `native_preflight=expected-fail`。生产指标
+抓取、告警回执、容量压测与运行资源实测仍无证据，G5 继续保持 `not-ready`。
+
+```text
+candidate=candidate-46446056896-a1-d0d0cfdfee5a
+rocky_six_role_acceptance=pass
+centos7_expected_reject=pass
+production_metrics_and_alerts=evidence-pending
+capacity_acceptance=not-run
+G5=not-ready
+```
