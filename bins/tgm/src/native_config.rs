@@ -160,6 +160,9 @@ fn validate(role: config::Role, values: &BTreeMap<String, Zeroizing<String>>) ->
         get("TGM_KMS_KEY_ARN"),
         get("TGM_LOCAL_KEK"),
         get("AWS_EC2_METADATA_DISABLED"),
+        get("TGM_KMS_ENDPOINT"),
+        get("TGM_KMS_ENDPOINT_INSECURE_ACK"),
+        get("TGM_PROFILE"),
     ));
     ensure!(
         problems.is_empty(),
