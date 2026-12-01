@@ -128,3 +128,23 @@ G4=not-passed
 该演练不产生生产扫描结果，不改变 §四 审批分界：生产备份读取、隔离恢复与
 生产范围扫描仍各自需要独立授权；FloodWait 继续被动等待，保持
 `partial/not-run`。
+## 实施记录增量（2026-12-01）：高保真生产形状演练
+
+同日另以**完整 58 个生产迁移**（真实角色目录、真实租户隔离 RLS、
+`canonical_events` 含 `content_hash`）的合成源库执行「备份→隔离恢复→
+裁剪→扫描→销毁」全链（授权 `G4-FP-ISOLATED-20261201-01`，合成对象；
+容器全部 `--network none`）。`tgm migrate` 应用 58 个版本，`audit-rls`
+28 项断言通过；恢复副本快照（全表行数与迁移校验和）与源一致；
+裁剪 `dedup=6 tasks=5 tenant_events=5 canonical_events=5 stopped=false`，
+扫描聚合与六种分类分支预期逐项一致；五项负向用例全部按设计拒绝；
+裁剪副本无 `content_hash` 列；演练后副本、容器与中间文件全部销毁。
+
+```text
+prodshape_drill=pass-synthetic-not-production
+drill_log_sha256=419ebf2c0be496c588c2e3e672597e2550dc6ef5e907e82571d1b25b3e16e057
+production_backup_read=not-run
+production_scan=not-run
+```
+
+该增量不改变审批分界：生产备份读取、隔离恢复与生产范围扫描仍各自需要
+针对真实生产对象的独立授权；当前获批目标机上未发现生产备份来源。
