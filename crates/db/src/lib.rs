@@ -24,6 +24,7 @@ pub mod credentials;
 /// G4 生产历史指纹重算：隔离裁剪副本上的裁剪、只读扫描与销毁。
 /// 提案 `docs/plan/proposals/G4-production-fingerprint-readonly-access.md`。
 pub mod g4_fingerprint_scan;
+pub mod kek_rewrap;
 pub mod lifecycle;
 pub mod media_cleanup;
 pub mod platform_retention;

@@ -65,6 +65,21 @@ enum Command {
         #[command(subcommand)]
         action: G4ScanCommand,
     },
+    /// KEK 存量密文重包：把 `identity_secrets` 里旧后端的 `dek_ciphertext`
+    /// 重包到目标后端。提案 docs/plan/proposals/KEK-rewrap-tool.md。
+    /// 默认只统计与验证（dry-run）；`--execute` 必须带批准记录编号。
+    KekRewrap {
+        #[arg(long)]
+        source_backend: String,
+        #[arg(long)]
+        target_backend: String,
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+        #[arg(long, requires = "execute")]
+        approval_ref: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        max_rows: i64,
+    },
     /// 导出 OpenAPI 契约；`--check` 则与仓库内的 openapi.json 比对
     Openapi {
         #[arg(long)]
@@ -222,13 +237,24 @@ impl From<&Role> for CoreRole {
 async fn build_kek(
     profile: tgm_core::profile::Profile,
 ) -> anyhow::Result<Arc<dyn tgm_core::kek::Kek>> {
-    match std::env::var("TGM_KEK_BACKEND").as_deref() {
-        Ok("env") => {
+    let backend = std::env::var("TGM_KEK_BACKEND").unwrap_or_default();
+    build_kek_for(profile, &backend).await
+}
+
+/// 按显式给定的后端种类构造。`build_kek` 从 `TGM_KEK_BACKEND` 取值，
+/// `kek-rewrap` 为 source / target 分别指定种类（两者必须不同，见
+/// `check_kek_rewrap`：同种类共用同一族环境变量，无法区分两个实例）。
+async fn build_kek_for(
+    profile: tgm_core::profile::Profile,
+    backend: &str,
+) -> anyhow::Result<Arc<dyn tgm_core::kek::Kek>> {
+    match backend {
+        "env" => {
             let raw = std::env::var("TGM_LOCAL_KEK")
                 .map_err(|_| anyhow::anyhow!("TGM_KEK_BACKEND=env 但缺少 TGM_LOCAL_KEK"))?;
             Ok(Arc::new(tgm_core::kek::EnvKek::new(profile, &raw)?))
         }
-        Ok("kms") => {
+        "kms" => {
             let key_arn = std::env::var("TGM_KMS_KEY_ARN")
                 .map_err(|_| anyhow::anyhow!("TGM_KMS_KEY_ARN 缺失 —— 预检本该拦住"))?;
             let kek = kms_kek::KmsKek::from_arn(&key_arn)
@@ -236,7 +262,7 @@ async fn build_kek(
                 .map_err(|_| anyhow::anyhow!("KMS KEK 初始化失败"))?;
             Ok(Arc::new(kek))
         }
-        Ok("openbao") => {
+        "openbao" => {
             let addr = std::env::var("TGM_OPENBAO_ADDR")
                 .map_err(|_| anyhow::anyhow!("TGM_OPENBAO_ADDR 缺失 —— 预检本该拦住"))?;
             let token = std::env::var("TGM_OPENBAO_TOKEN")
@@ -258,7 +284,7 @@ async fn build_kek(
                 cacert.as_deref(),
             )?))
         }
-        _ => anyhow::bail!("TGM_KEK_BACKEND 只接受 kms、openbao 或 env"),
+        _ => anyhow::bail!("后端种类只接受 env、kms 或 openbao"),
     }
 }
 
@@ -748,6 +774,77 @@ fn present_env_names() -> Vec<String> {
         .collect()
 }
 
+/// KEK 存量密文重包命令（提案 docs/plan/proposals/KEK-rewrap-tool.md）。
+/// 环境边界与清理命令同形：只允许 profile、本命令连接串、两个后端变量族
+/// 与可选日志配置，混入其他已登记凭据即拒绝。执行身份必须是迁移 0065
+/// 创建的 `kek_rewrap` 受限角色 —— `kek_rewrap::run` 在第一步就核对。
+fn kek_rewrap_command(
+    source_backend: &str,
+    target_backend: &str,
+    execute: bool,
+    approval_ref: Option<&str>,
+    max_rows: i64,
+) -> anyhow::Result<()> {
+    let present = present_env_names();
+    let names: Vec<&str> = present.iter().map(String::as_str).collect();
+    let profile = std::env::var("TGM_PROFILE").ok();
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let imds_disabled = std::env::var("AWS_EC2_METADATA_DISABLED").ok();
+    let kms_ack = std::env::var("TGM_KMS_ENDPOINT_INSECURE_ACK").ok();
+    let env = tgm_core::config::KekRewrapEnv {
+        source_backend,
+        target_backend,
+        execute,
+        approval_ref,
+        imds_disabled: imds_disabled.as_deref(),
+        kms_ack: kms_ack.as_deref(),
+    };
+    let problems =
+        tgm_core::config::check_kek_rewrap(profile.as_deref(), &names, rust_log.as_deref(), &env);
+    if !problems.is_empty() {
+        for problem in problems {
+            eprintln!("tgm: 配置错误：{problem}");
+        }
+        anyhow::bail!("KEK 重包配置错误，拒绝执行");
+    }
+    if execute {
+        println!(
+            "tgm: KEK 重包执行模式：approval_ref={} source={} target={} max_rows={}",
+            approval_ref.unwrap_or_default(),
+            source_backend,
+            target_backend,
+            max_rows
+        );
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let parsed_profile = tgm_core::profile::Profile::parse(
+            &profile.ok_or_else(|| anyhow::anyhow!("缺少 TGM_PROFILE —— 预检本该拦住"))?,
+        )?;
+        let source = build_kek_for(parsed_profile, source_backend).await?;
+        let target = build_kek_for(parsed_profile, target_backend).await?;
+        let url = std::env::var("TGM_DB_URL_KEK_REWRAP")
+            .map_err(|_| anyhow::anyhow!("缺少 TGM_DB_URL_KEK_REWRAP"))?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .map_err(|_| anyhow::anyhow!("KEK 重包数据库连接失败"))?;
+        let report = tgm_db::kek_rewrap::run(&pool, &*source, &*target, execute, max_rows)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        pool.close().await;
+        println!(
+            "tgm: KEK 重包结束：scanned={} rewrapped={} stopped_by_rows={} dry_run={}",
+            report.scanned, report.rewrapped, report.stopped_by_rows, !execute
+        );
+        if report.stopped_by_rows {
+            anyhow::bail!("重包命中行数上限，带更大的 --max-rows 重跑（续传安全）");
+        }
+        Ok(())
+    })
+}
+
 /// G4 指纹重算扫描的环境检查与执行。三条动作共用一套「独立凭据边界」：
 /// 只允许 profile、本命令的连接串与可选日志配置，混入其他已登记凭据即拒绝 ——
 /// 与清理命令同形（eng/01 §二的每行「拒绝混入」）。扫描身份与目标库
@@ -1200,6 +1297,22 @@ fn main() -> anyhow::Result<()> {
     {
         return tenant_purge_command(tenant_id, max_tenants);
     }
+    if let Command::KekRewrap {
+        source_backend,
+        target_backend,
+        execute,
+        approval_ref,
+        max_rows,
+    } = cmd
+    {
+        return kek_rewrap_command(
+            &source_backend,
+            &target_backend,
+            execute,
+            approval_ref.as_deref(),
+            max_rows,
+        );
+    }
     if let Command::G4FingerprintScan { action } = cmd {
         return g4_fingerprint_scan_command(action);
     }
@@ -1437,6 +1550,7 @@ fn main() -> anyhow::Result<()> {
         Command::TenantLifecycle { .. } => unreachable!("已在上面处理"),
         Command::PurgeDeletedTenants { .. } => unreachable!("已在上面处理"),
         Command::G4FingerprintScan { .. } => unreachable!("已在上面处理"),
+        Command::KekRewrap { .. } => unreachable!("已在上面处理"),
         Command::Openapi { check } => {
             openapi(check)?;
         }

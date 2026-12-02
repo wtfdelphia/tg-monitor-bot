@@ -62,6 +62,21 @@ pub enum ConfigProblem {
     #[error("TGM_OPENBAO_KEY_VERSION 必须是正整数")]
     InvalidOpenBaoKeyVersion,
 
+    #[error("kek-rewrap 缺少 {0}")]
+    RewrapMissing(&'static str),
+
+    #[error("kek-rewrap 多配了 {0}")]
+    RewrapUnexpected(&'static str),
+
+    #[error("kek-rewrap 的 source 与 target 不得是同一种后端：同名环境变量无法区分两个实例")]
+    RewrapSameBackend,
+
+    #[error("kek-rewrap 的后端种类只接受 env、kms 或 openbao")]
+    RewrapInvalidBackend(String),
+
+    #[error("kek-rewrap --execute 必须提供 --approval-ref")]
+    RewrapApprovalMissing,
+
     #[error("TGM_KEK_BACKEND=env 时必须设置 TGM_LOCAL_KEK")]
     MissingLocalKek,
 
@@ -701,6 +716,145 @@ pub fn check_g4_fingerprint_scan(
     problems
 }
 
+/// KEK 重包命令的环境边界（提案 KEK-rewrap-tool §3.3）。
+/// 与清理命令同形：profile + 本命令连接串 + 两个后端的变量族，其余已登记
+/// 变量一律拒绝混入。source 与 target 必须是不同种类的后端 —— 同一种类
+/// 的实例共用同一族环境变量，无法在一个进程里区分两个实例。
+/// KEK 重包命令的环境集合，收成结构体避免长参数列表（同 `OpenBaoBackendEnv`）。
+pub struct KekRewrapEnv<'a> {
+    pub source_backend: &'a str,
+    pub target_backend: &'a str,
+    pub execute: bool,
+    pub approval_ref: Option<&'a str>,
+    pub imds_disabled: Option<&'a str>,
+    pub kms_ack: Option<&'a str>,
+}
+
+pub fn check_kek_rewrap(
+    raw_profile: Option<&str>,
+    present: &[&str],
+    rust_log: Option<&str>,
+    env: &KekRewrapEnv<'_>,
+) -> Vec<ConfigProblem> {
+    let KekRewrapEnv {
+        source_backend,
+        target_backend,
+        execute,
+        approval_ref,
+        imds_disabled,
+        kms_ack,
+    } = *env;
+    let mut problems = Vec::new();
+    let profile = match raw_profile {
+        None => {
+            problems.push(ConfigProblem::ProfileMissing);
+            None
+        }
+        Some(raw) => match Profile::parse(raw) {
+            Ok(profile) => Some(profile),
+            Err(_) => {
+                problems.push(ConfigProblem::ProfileUnknown(raw.to_owned()));
+                None
+            }
+        },
+    };
+    if !present.contains(&"TGM_DB_URL_KEK_REWRAP") {
+        problems.push(ConfigProblem::Missing("TGM_DB_URL_KEK_REWRAP"));
+    }
+    let source_family = match rewrap_backend_family(source_backend) {
+        Some(family) => family,
+        None => {
+            problems.push(ConfigProblem::RewrapInvalidBackend(
+                source_backend.to_owned(),
+            ));
+            &[]
+        }
+    };
+    let target_family = match rewrap_backend_family(target_backend) {
+        Some(family) => family,
+        None => {
+            problems.push(ConfigProblem::RewrapInvalidBackend(
+                target_backend.to_owned(),
+            ));
+            &[]
+        }
+    };
+    if source_backend == target_backend && rewrap_backend_family(source_backend).is_some() {
+        problems.push(ConfigProblem::RewrapSameBackend);
+    }
+    for name in source_family.iter().chain(target_family.iter()) {
+        if !present.contains(name) {
+            problems.push(ConfigProblem::RewrapMissing(name));
+        }
+    }
+    // 可选项按涉及的后端种类放行：kms 的 endpoint 覆盖族、openbao 的 CACERT。
+    // 不涉及的后端，其可选项混进来同样按多配处理。
+    let involves_kms = source_backend == "kms" || target_backend == "kms";
+    let involves_openbao = source_backend == "openbao" || target_backend == "openbao";
+    for name in known_names() {
+        if !present.contains(name)
+            || source_family.contains(name)
+            || target_family.contains(name)
+            || ["TGM_PROFILE", "TGM_DB_URL_KEK_REWRAP", "RUST_LOG"].contains(name)
+        {
+            continue;
+        }
+        let allowed = matches!(
+            *name,
+            "TGM_KMS_ENDPOINT" | "TGM_KMS_ENDPOINT_INSECURE_ACK" | "AWS_EC2_METADATA_DISABLED"
+        ) && involves_kms
+            || *name == "TGM_OPENBAO_CACERT" && involves_openbao;
+        if !allowed {
+            problems.push(ConfigProblem::RewrapUnexpected(name));
+        }
+    }
+    if present.contains(&"DATABASE_URL") {
+        problems.push(ConfigProblem::RewrapUnexpected("DATABASE_URL"));
+    }
+    // kms 后端沿用 serve 侧的两道护栏：IMDS 禁用与生产 endpoint 覆盖确认。
+    // 值校验与 check_kek_backend 同口径，值由调用方收集后传入（不在本函数读
+    // env，保持纯函数可测）。
+    let involves_kms_guard = source_backend == "kms" || target_backend == "kms";
+    if involves_kms_guard {
+        if !imds_disabled.is_some_and(|value| value.eq_ignore_ascii_case("true")) {
+            problems.push(ConfigProblem::AwsImdsNotDisabled);
+        }
+        let endpoint_set = present.contains(&"TGM_KMS_ENDPOINT");
+        if endpoint_set
+            && profile.is_some_and(Profile::is_production)
+            && kms_ack != Some(KMS_ENDPOINT_INSECURE_ACK)
+        {
+            problems.push(ConfigProblem::KmsEndpointOverrideNotAcknowledged);
+        }
+    }
+    if execute && approval_ref.is_none_or(str::is_empty) {
+        problems.push(ConfigProblem::RewrapApprovalMissing);
+    }
+    if profile.is_some_and(Profile::is_production)
+        && let Some(filter) = rust_log
+        && !filter.contains("sqlx=warn")
+    {
+        problems.push(ConfigProblem::SqlxLogNotSilenced(filter.to_owned()));
+    }
+    problems
+}
+
+/// 各后端必填变量族。可选项（endpoint 覆盖、CACERT）由调用侧的
+/// `allowed_extra` 放行，必填项缺失在命令连库之前就报出来。
+fn rewrap_backend_family(backend: &str) -> Option<&'static [&'static str]> {
+    match backend {
+        "env" => Some(&["TGM_LOCAL_KEK"]),
+        "kms" => Some(&["TGM_KMS_KEY_ARN"]),
+        "openbao" => Some(&[
+            "TGM_OPENBAO_ADDR",
+            "TGM_OPENBAO_TOKEN",
+            "TGM_OPENBAO_KEY",
+            "TGM_OPENBAO_KEY_VERSION",
+        ]),
+        _ => None,
+    }
+}
+
 fn check_cleanup(
     raw_profile: Option<&str>,
     present: &[&str],
@@ -830,6 +984,7 @@ fn known_names() -> &'static [&'static str] {
         "TGM_PLATFORM_API_HASH",
         "TGM_DB_URL_G4_SCAN_SOURCE",
         "TGM_DB_URL_G4_SCAN_DEST",
+        "TGM_DB_URL_KEK_REWRAP",
     ]
 }
 
@@ -837,6 +992,147 @@ fn known_names() -> &'static [&'static str] {
 // 同 kek.rs：测试里的 expect/unwrap 就是断言本身。
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn kek_rewrap_configuration_is_an_independent_credential_boundary() {
+        let present: Vec<&str> = vec![
+            "TGM_PROFILE",
+            "TGM_DB_URL_KEK_REWRAP",
+            "TGM_LOCAL_KEK",
+            "TGM_OPENBAO_ADDR",
+            "TGM_OPENBAO_TOKEN",
+            "TGM_OPENBAO_KEY",
+            "TGM_OPENBAO_KEY_VERSION",
+        ];
+        let env = KekRewrapEnv {
+            source_backend: "env",
+            target_backend: "openbao",
+            execute: false,
+            approval_ref: None,
+            imds_disabled: None,
+            kms_ack: None,
+        };
+        assert!(check_kek_rewrap(Some("production"), &present, None, &env).is_empty());
+        // execute 缺批准记录必须报
+        let problems = check_kek_rewrap(
+            Some("production"),
+            &present,
+            None,
+            &KekRewrapEnv {
+                execute: true,
+                approval_ref: None,
+                ..env
+            },
+        );
+        assert!(problems.contains(&ConfigProblem::RewrapApprovalMissing));
+        assert!(
+            check_kek_rewrap(
+                Some("production"),
+                &present,
+                None,
+                &KekRewrapEnv {
+                    execute: true,
+                    approval_ref: Some("APPROVAL-001"),
+                    ..env
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn kek_rewrap_rejects_mixed_credentials_and_same_backend() {
+        let mut present: Vec<&str> = vec![
+            "TGM_PROFILE",
+            "TGM_DB_URL_KEK_REWRAP",
+            "TGM_LOCAL_KEK",
+            "TGM_OPENBAO_ADDR",
+            "TGM_OPENBAO_TOKEN",
+            "TGM_OPENBAO_KEY",
+            "TGM_OPENBAO_KEY_VERSION",
+            "TGM_DB_URL_APP",
+        ];
+        let base = KekRewrapEnv {
+            source_backend: "env",
+            target_backend: "openbao",
+            execute: false,
+            approval_ref: None,
+            imds_disabled: None,
+            kms_ack: None,
+        };
+        let problems = check_kek_rewrap(Some("development"), &present, None, &base);
+        assert!(problems.contains(&ConfigProblem::RewrapUnexpected("TGM_DB_URL_APP")));
+
+        // 同种类后端共用环境变量族，无法区分两个实例
+        let problems = check_kek_rewrap(
+            Some("development"),
+            &present,
+            None,
+            &KekRewrapEnv {
+                target_backend: "env",
+                ..base
+            },
+        );
+        assert!(problems.contains(&ConfigProblem::RewrapSameBackend));
+
+        // 缺目标后端的必填变量族
+        let minimal: Vec<&str> = vec!["TGM_PROFILE", "TGM_DB_URL_KEK_REWRAP", "TGM_LOCAL_KEK"];
+        let problems = check_kek_rewrap(Some("development"), &minimal, None, &base);
+        assert!(problems.contains(&ConfigProblem::RewrapMissing("TGM_OPENBAO_ADDR")));
+
+        // 未知后端种类
+        let problems = check_kek_rewrap(
+            Some("development"),
+            &present,
+            None,
+            &KekRewrapEnv {
+                target_backend: "hsm",
+                ..base
+            },
+        );
+        assert!(problems.contains(&ConfigProblem::RewrapInvalidBackend("hsm".to_owned())));
+
+        // kms 可选覆盖族：涉及 kms 时 endpoint 变量不算多配；缺 IMDS 禁用要报。
+        // 换后端组合前先移除 env 变量族与多配的变量，避免它们被正确地判为多配
+        present.retain(|name| *name != "TGM_LOCAL_KEK" && *name != "TGM_DB_URL_APP");
+        present.push("TGM_KMS_KEY_ARN");
+        present.push("TGM_KMS_ENDPOINT");
+        present.push("AWS_EC2_METADATA_DISABLED");
+        present.push("TGM_KMS_ENDPOINT_INSECURE_ACK");
+        let problems = check_kek_rewrap(
+            Some("production"),
+            &present,
+            None,
+            &KekRewrapEnv {
+                source_backend: "kms",
+                imds_disabled: Some("true"),
+                kms_ack: Some(KMS_ENDPOINT_INSECURE_ACK),
+                ..base
+            },
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn kek_rewrap_rejects_missing_profile_and_database() {
+        let present: Vec<&str> = vec!["TGM_LOCAL_KEK"];
+        let problems = check_kek_rewrap(
+            None,
+            &present,
+            None,
+            &KekRewrapEnv {
+                source_backend: "env",
+                target_backend: "openbao",
+                execute: false,
+                approval_ref: None,
+                imds_disabled: None,
+                kms_ack: None,
+            },
+        );
+        assert!(problems.contains(&ConfigProblem::ProfileMissing));
+        assert!(problems.contains(&ConfigProblem::Missing("TGM_DB_URL_KEK_REWRAP")));
+    }
+
     #[test]
     fn g4_scan_configuration_is_an_independent_credential_boundary() {
         let trim_present = [
@@ -955,10 +1251,11 @@ mod tests {
         }
     }
     use super::{
-        COMMON, ConfigProblem, G4ScanAction, KMS_ENDPOINT_INSECURE_ACK, OpenBaoBackendEnv, Role,
-        check, check_auth_cleanup, check_g4_fingerprint_scan, check_kek_backend,
-        check_openbao_backend, check_platform_cleanup, check_shared_cleanup, check_tenant_cleanup,
-        check_tenant_purge, extra_required, known_names, validate_oidc_alg,
+        COMMON, ConfigProblem, G4ScanAction, KMS_ENDPOINT_INSECURE_ACK, KekRewrapEnv,
+        OpenBaoBackendEnv, Role, check, check_auth_cleanup, check_g4_fingerprint_scan,
+        check_kek_backend, check_kek_rewrap, check_openbao_backend, check_platform_cleanup,
+        check_shared_cleanup, check_tenant_cleanup, check_tenant_purge, extra_required,
+        known_names, validate_oidc_alg,
     };
     use crate::oidc::OidcSigningAlgorithm;
 
