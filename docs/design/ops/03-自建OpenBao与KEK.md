@@ -100,7 +100,7 @@ tgm kek-rewrap --source-backend env --target-backend openbao \
 - `--source-backend` 与 `--target-backend` 必须是不同种类（env、kms、openbao）；
   同种类共用环境变量族，无法区分两个实例。
 - 默认只统计与验证；`--execute` 必填 `--approval-ref`。生产重包另需责任方
-  独立批准范围与窗口。
+  独立批准范围与窗口，申请格式见 `docs/plan/evidence/生产KEK重包授权模板-2026-12-02.md`。
 - 写前用目标后端回读验证；任何一行失败即整批停止，已提交的租户不回滚。
   重跑只处理仍为旧 `kek_id` 的行，天然续传；命中 `--max-rows` 会置停止标志。
 - 重包经 0025/0053 触发器推进该身份的目标探针代次：重包后目标频道会被重新探测。

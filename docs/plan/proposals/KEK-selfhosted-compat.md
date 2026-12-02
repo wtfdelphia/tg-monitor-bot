@@ -98,7 +98,7 @@
 1. 过渡方案（3.1）已由 PR #155 合入；其 local-kms 证据必须标明非生产级。
 2. 正式后端（3.2）已由 PR #156 合入；PR #158 已提供 `tgm kek-rewrap` 工具。
 3. OpenBao 独立服务运维手册已补齐（`docs/design/ops/03-自建OpenBao与KEK.md` §六–§十）；隔离环境已用合成数据验证持久化、seal/unseal、审计、备份恢复与 token 轮换（§6.3，8 项通过）；重包部分失败后的回滚与续跑语义由 REWRAP-9 覆盖。
-4. 生产备份读取、生产重包、OpenBao 接管和移除 local-kms endpoint/insecure ack 均需针对精确环境、范围、窗口、操作者及停止/回滚条件另行批准。当前提案不授权这些生产动作。
+4. 生产备份读取、生产重包、OpenBao 接管和移除 local-kms endpoint/insecure ack 均需针对精确环境、范围、窗口、操作者及停止/回滚条件另行批准。当前提案不授权这些生产动作。生产重包的授权申请格式已起草为 `docs/plan/evidence/生产KEK重包授权模板-2026-12-02.md`（待责任方审阅）。
 
 判据出处：ADR-0011、ADR-0012；`docs/design/eng/01-配置与Secret.md` §二、§三；`docs/design/ops/01-上线就绪与运维.md` §一（指标门槛）；G3-G5 出口复核 §十三、§十四。
 
