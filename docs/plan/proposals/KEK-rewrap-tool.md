@@ -37,10 +37,9 @@ local-kms 运行四个角色。切换到 §3.2 的 OpenBao 后端时，`identity
 - 参数：`--source-backend`/`--target-backend` 及各自的既有环境变量族
   （复用 `build_kek` 的构造，不新造解析）；`--dry-run`（默认）与 `--execute`；
   `--max-rows`、`--approval-ref`（执行模式必填，写入审计记录）。
-- 流程（execute）：按租户迭代（`tenants` 无 RLS，先取 id 列表），逐事务
+- 流程（execute）：按租户迭代（`tenants` 无 RLS，先取 id 列表），每个租户单独开启事务
   `set_config('app.tenant_id')` → 选 `kek_id = <source>` 的行 → 旧 KEK unwrap →
-  新 KEK wrap → **先用新 KEK 回读验证解得开** → 同行事务内 `UPDATE`。
-  一行一事务，失败即停并报告已完成计数；重跑天然续传（只选仍为旧 `kek_id` 的行）。
+  新 KEK wrap → **先用新 KEK 回读验证解得开** → 更新该行。当前租户事务内任一行失败会回滚该租户的全部更新；此前已提交租户保持完成。失败即停；重跑天然续传（只选仍为旧 `kek_id` 的行）。
 - dry-run：只统计旧 `kek_id` 行数、逐行验证旧 KEK 可解，不写任何东西。
 - 日志只输出计数与 `kek_id` 前缀；密文、DEK、token 一律不出现在输出。
 
@@ -78,8 +77,7 @@ local-kms 运行四个角色。切换到 §3.2 的 OpenBao 后端时，`identity
 
 ## 五、测试计划
 
-- 单测：wrap/unwrap 桩往返；错误 context 拒绝；验证失败不写入；续传只处理旧
-  `kek_id` 行；dry-run 零写入。
+- 单测：wrap/unwrap 桩往返；错误 context 拒绝；验证失败不写入；租户事务中断后回滚该租户、保留此前已提交租户并可续跑；续传只处理旧 `kek_id` 行；dry-run 零写入。
 - `sqlx::test` 受限角色：以 `kek_rewrap` 等价身份连接，断言只能动
   `dek_ciphertext`/`kek_id` 两列、恒真策略缺位时读不到跨租户行。
 - 卡口：`scripts/ai-driver/ai-gates.sh` 全量，含 `audit-rls` 与 double-pass。
@@ -87,7 +85,7 @@ local-kms 运行四个角色。切换到 §3.2 的 OpenBao 后端时，`identity
 ## 六、实施记录（2026-12-02）
 
 - `crates/db/src/kek_rewrap.rs`：`run()` 以 `kek_rewrap` 受限角色按租户迭代，
-  逐行旧解新包、写前用目标后端回读验证、一行一事务、`max_rows` 命中即停并置
+  逐行旧解新包、写前用目标后端回读验证、每租户一事务、`max_rows` 命中即停并置
   `stopped_by_rows`（续传只处理仍为旧 `kek_id` 的行）。密文与身份明细不进返回值。
 - `bins/tgm`：新增 `kek-rewrap` 子命令（默认 dry-run，`--execute` 必填
   `--approval-ref`），环境边界经 `check_kek_rewrap` 独立凭据边界校验；
@@ -101,11 +99,11 @@ local-kms 运行四个角色。切换到 §3.2 的 OpenBao 后端时，`identity
   的 SELECT 仅 `C18` 报红。`scripts/audit-double-pass.sh` 已登记。
 - 配置面：`TGM_DB_URL_KEK_REWRAP` 登记进 `known_names`；kms 后端沿用
   IMDS 禁用与生产 endpoint 覆盖确认两道护栏（值由调用方收集后传入，纯函数可测）。
-- 反向测试 `crates/db/tests/kek_rewrap.rs` 八项全过（REWRAP-1..8，见 eng/03）。
+- 反向测试 `crates/db/tests/kek_rewrap.rs` 覆盖 REWRAP-1..9（见 eng/03）；跨租户失败后保留此前已提交租户、回滚失败租户并可续跑。
 - 静态卡口全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features
   -- -D warnings`、`audit-rls` 29 条 0 报红。
 
-未做（保持提案 §四 边界）：生产执行、回包失败恢复与回滚流程、
+未做（保持提案 §四 边界）：生产执行、生产环境回包失败恢复与回滚演练、
 `TGM_KMS_ENDPOINT_INSECURE_ACK` 的部署侧撤除。生产重包另需独立授权。
 
 ## 七、判据出处

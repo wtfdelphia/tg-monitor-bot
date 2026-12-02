@@ -10,6 +10,7 @@ mod support;
 use async_trait::async_trait;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tgm_core::ids::{IdentityId, TenantId};
 use tgm_core::kek::{DEK_LEN, EnvKek, Kek, KekContext, KekError};
 use tgm_core::profile::Profile;
@@ -81,6 +82,39 @@ impl Kek for ReadbackBrokenKek {
     }
     fn kek_id(&self) -> &str {
         "broken:target:v1"
+    }
+}
+
+struct ReadbackFailsAfterKek {
+    inner: EnvKek,
+    calls: AtomicUsize,
+    fail_on: usize,
+}
+
+#[async_trait]
+impl Kek for ReadbackFailsAfterKek {
+    async fn wrap(
+        &self,
+        dek: &Secret<[u8; DEK_LEN]>,
+        context: &KekContext,
+    ) -> Result<Vec<u8>, KekError> {
+        self.inner.wrap(dek, context).await
+    }
+
+    async fn unwrap(
+        &self,
+        ciphertext: &[u8],
+        context: &KekContext,
+    ) -> Result<Secret<[u8; DEK_LEN]>, KekError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.fail_on {
+            return Err(KekError::Crypto);
+        }
+        self.inner.unwrap(ciphertext, context).await
+    }
+
+    fn kek_id(&self) -> &str {
+        "new:backend:v1"
     }
 }
 
@@ -252,6 +286,90 @@ async fn max_rows_stops_and_rerun_continues(admin: PgPool) {
     for identity in &identities {
         let (_, kek_id) = row_of(&admin, *identity).await;
         assert_eq!(kek_id, "new:backend:v1");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations-test")]
+async fn failure_after_committed_tenant_preserves_prior_work_and_resumes(admin: PgPool) {
+    let (app, admin) = support::pools(admin).await;
+    let first_tenant = seed_tenant(&admin, "rewrap-partial-a", 6810).await;
+    let second_tenant = seed_tenant(&admin, "rewrap-partial-b", 6811).await;
+    let first_identity = seed_identity(&admin, first_tenant).await;
+    let second_identities = [
+        seed_identity(&admin, second_tenant).await,
+        seed_identity(&admin, second_tenant).await,
+    ];
+    let source = RenamedKek::new(OLD_KEK_B64, "old:backend:v1");
+    let target = RenamedKek::new(NEW_KEK_B64, "new:backend:v1");
+    store(
+        &app,
+        &source,
+        first_tenant,
+        first_identity,
+        b"token-partial-a",
+    )
+    .await;
+    store(
+        &app,
+        &source,
+        second_tenant,
+        second_identities[0],
+        b"token-partial-b0",
+    )
+    .await;
+    store(
+        &app,
+        &source,
+        second_tenant,
+        second_identities[1],
+        b"token-partial-b1",
+    )
+    .await;
+
+    let interrupted = ReadbackFailsAfterKek {
+        inner: EnvKek::new(Profile::Development, NEW_KEK_B64).expect("构造目标 KEK 失败"),
+        calls: AtomicUsize::new(0),
+        fail_on: 3,
+    };
+    let rewrap = rewrap_pool(&admin).await;
+    let error = kek_rewrap::run(&rewrap, &source, &interrupted, true, 100)
+        .await
+        .expect_err("第二个租户中回读失败应停止批次");
+    assert!(
+        matches!(error, RewrapError::VerificationFailed(id) if id == second_identities[1].get()),
+        "{error:?}"
+    );
+
+    assert_eq!(row_of(&admin, first_identity).await.1, "new:backend:v1");
+    for identity in second_identities {
+        assert_eq!(row_of(&admin, identity).await.1, "old:backend:v1");
+    }
+
+    let resumed = kek_rewrap::run(&rewrap, &source, &target, true, 100)
+        .await
+        .expect("失败后续跑应只处理剩余旧 KEK 行");
+    assert_eq!(resumed.scanned, 2);
+    assert_eq!(resumed.rewrapped, 2);
+    assert_eq!(row_of(&admin, first_identity).await.1, "new:backend:v1");
+
+    for (tenant, identity, expected) in [
+        (first_tenant, first_identity, b"token-partial-a".as_slice()),
+        (
+            second_tenant,
+            second_identities[0],
+            b"token-partial-b0".as_slice(),
+        ),
+        (
+            second_tenant,
+            second_identities[1],
+            b"token-partial-b1".as_slice(),
+        ),
+    ] {
+        let value = load_identity_secret(&app, &target, tenant, identity)
+            .await
+            .expect("目标 KEK 读取失败")
+            .expect("续跑后的凭据缺失");
+        assert_eq!(value.expose().as_slice(), expected);
     }
 }
 
