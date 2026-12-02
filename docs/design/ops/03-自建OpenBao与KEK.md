@@ -63,8 +63,9 @@ TGM_OPENBAO_CACERT=<可选的绝对 PEM 路径>
 自签 CA 文件必须是 root 或服务用户拥有、不可被组/其他用户写入的普通 PEM 文件。
 `TGM_OPENBAO_KEY_VERSION` 固定写入版本，`identity_secrets.kek_id` 为
 `openbao:<key>:v<version>`。**不得只提高版本号或直接换后端**：当前凭据读取路径要求
-数据库 `kek_id` 与当前 KEK 完全一致。local-kms/KMS 到 OpenBao 的存量密文重包工具和
-回滚流程必须先单独实现、演练并批准，之后才能迁移已有身份。
+数据库 `kek_id` 与当前 KEK 完全一致。存量密文必须先经 `tgm kek-rewrap`
+逐行重包（提案 `docs/plan/proposals/KEK-rewrap-tool.md`），失败恢复与回滚流程
+仍需在迁移已有身份前单独演练并批准。
 
 离线检查示例：
 
@@ -75,7 +76,38 @@ tgm serve --role delivery --env-file /etc/tgm/delivery.env --check-config
 该检查验证角色白名单、必填项、Transit key 名、HTTPS 回环地址、key version 和 CA 文件属性；不连接 OpenBao。
 真实启动的 KEK 自测会连接 Transit。OpenBao 不可用或策略不满足时，服务必须失败关闭。
 
-## 四、隔离验收
+## 四、存量密文重包
+
+把已有身份从 local-kms/KMS 迁到 OpenBao 前，先用 `tgm kek-rewrap` 重包存量
+`dek_ciphertext`（提案 `docs/plan/proposals/KEK-rewrap-tool.md`）：
+
+```bash
+# 第一步：只统计与逐行验证，不写任何行
+TGM_PROFILE=production \
+TGM_DB_URL_KEK_REWRAP=postgres://kek_rewrap:<pw>@127.0.0.1:5432/tgm \
+TGM_LOCAL_KEK=<源后端密钥族> \
+TGM_OPENBAO_ADDR=https://127.0.0.1:8200 TGM_OPENBAO_TOKEN=<目标 token> \
+TGM_OPENBAO_KEY=tgm-kek TGM_OPENBAO_KEY_VERSION=1 \
+tgm kek-rewrap --source-backend env --target-backend openbao
+
+# 第二步：带批准记录执行（--max-rows 用第一步的 scanned 值）
+tgm kek-rewrap --source-backend env --target-backend openbao \
+  --execute --approval-ref <批准记录编号> --max-rows <scanned>
+```
+
+规则与边界：
+
+- `--source-backend` 与 `--target-backend` 必须是不同种类（env、kms、openbao）；
+  同种类共用环境变量族，无法区分两个实例。
+- 默认只统计与验证；`--execute` 必填 `--approval-ref`。生产重包另需责任方
+  独立批准范围与窗口。
+- 写前用目标后端回读验证；任何一行失败即整批停止，已提交的租户不回滚。
+  重跑只处理仍为旧 `kek_id` 的行，天然续传；命中 `--max-rows` 会置停止标志。
+- 重包经 0025/0053 触发器推进该身份的目标探针代次：重包后目标频道会被重新探测。
+- 重包完成并确认四角色以新后端启动正常后，再撤掉环境文件里的
+  `TGM_KMS_ENDPOINT` / `TGM_KMS_ENDPOINT_INSECURE_ACK` 覆盖。
+
+## 五、隔离验收
 
 隔离验收应使用临时数据目录、临时 Transit key 和测试 token，不复用生产 token、生产 key、
 数据库或租户凭据。验收并记录：

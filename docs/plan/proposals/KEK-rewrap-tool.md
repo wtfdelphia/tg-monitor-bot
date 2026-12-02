@@ -2,7 +2,7 @@
 
 任务 id：`KEK-rewrap-tool`。
 
-状态：待批准。上游 `KEK-selfhosted-compat` §3.1（PR #155）与 §3.2（PR #156）已合入；
+状态：维护人于 2026-12-02 批准（「批准 实施」），代码实施已落地。上游 `KEK-selfhosted-compat` §3.1（PR #155）与 §3.2（PR #156）已合入；
 本提案是该提案 §七 顺序第 2 步的剩余部分。
 
 ## 一、背景与缺口
@@ -84,7 +84,31 @@ local-kms 运行四个角色。切换到 §3.2 的 OpenBao 后端时，`identity
   `dek_ciphertext`/`kek_id` 两列、恒真策略缺位时读不到跨租户行。
 - 卡口：`scripts/ai-driver/ai-gates.sh` 全量，含 `audit-rls` 与 double-pass。
 
-## 六、判据出处
+## 六、实施记录（2026-12-02）
+
+- `crates/db/src/kek_rewrap.rs`：`run()` 以 `kek_rewrap` 受限角色按租户迭代，
+  逐行旧解新包、写前用目标后端回读验证、一行一事务、`max_rows` 命中即停并置
+  `stopped_by_rows`（续传只处理仍为旧 `kek_id` 的行）。密文与身份明细不进返回值。
+- `bins/tgm`：新增 `kek-rewrap` 子命令（默认 dry-run，`--execute` 必填
+  `--approval-ref`），环境边界经 `check_kek_rewrap` 独立凭据边界校验；
+  `build_kek` 重构出 `build_kek_for(profile, backend)` 供 source/target 分别构造。
+- 迁移 `0065`（生产与测试两套）：`kek_rewrap` 受限角色 + 列级 GRANT +
+  `identities`/`target_channels` 定向策略。触发器链（0025/0053
+  `invalidate_identity_target_probes`，SECURITY INVOKER）以本角色身份执行，
+  故同步锁定其读 `tenants.status`、更新 `target_channels` 十一个探针列的最小权限。
+- 审计 `C18`：锁死 `kek_rewrap` 属性、成员关系、对象所有权、逐列权限、
+  恰好两条非恒真定向策略；双遍给 `kek_rewrap` 多授 `identity_secrets.nonce`
+  的 SELECT 仅 `C18` 报红。`scripts/audit-double-pass.sh` 已登记。
+- 配置面：`TGM_DB_URL_KEK_REWRAP` 登记进 `known_names`；kms 后端沿用
+  IMDS 禁用与生产 endpoint 覆盖确认两道护栏（值由调用方收集后传入，纯函数可测）。
+- 反向测试 `crates/db/tests/kek_rewrap.rs` 八项全过（REWRAP-1..8，见 eng/03）。
+- 静态卡口全绿：`cargo fmt --check`、`cargo clippy --all-targets --all-features
+  -- -D warnings`、`audit-rls` 29 条 0 报红。
+
+未做（保持提案 §四 边界）：生产执行、回包失败恢复与回滚流程、
+`TGM_KMS_ENDPOINT_INSECURE_ACK` 的部署侧撤除。生产重包另需独立授权。
+
+## 七、判据出处
 
 ADR-0011、ADR-0012；`docs/design/eng/01-配置与Secret.md` §三；
 `docs/design/spec/05-安全与租户隔离.md` §七；
