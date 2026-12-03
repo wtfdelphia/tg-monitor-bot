@@ -2,15 +2,19 @@
 
 任务 id：`KEK-rewrap-isolated-e2e-drill`。
 
-状态：待批准。上游依赖已全部合入 `cloud/dev`：OpenBao 后端（`KEK-selfhosted-compat`
+状态：维护人已批准，PR #165 已合入 `cloud/dev`。上游依赖包括 OpenBao 后端（`KEK-selfhosted-compat`
 §3.2）、`tgm kek-rewrap` 工具（`KEK-rewrap-tool`，PR #158）、阶段 0–7 生产部署与
 备份固化（执行方案 §9.1–§9.10）、接管与 local-kms 下线（§9.11–§9.12）。
+
+2026-12-03 开发机初验已完成限行续跑、Transit 读回和合成备份恢复，探针失效检查失败。
+实测结果见执行方案 §9.13，修复范围见 [`KEK-rewrap-probe-rls`](KEK-rewrap-probe-rls.md)。
+同日按该修复提案落地 0066 迁移后复验通过（运行编号 `tgm-rewrap-drill-6e3af95c81ab`），
+结果见执行方案 §9.14，§十一 状态转为 `rewrap_isolated_e2e_drill=pass`。
 
 ## 一、背景与缺口
 
 重包的生产执行条件是「隔离失败恢复演练通过且生产备份可恢复」
-（`KEK-selfhosted-compat` §八）。现有证据链分三段，各自通过，但**合起来的形状
-从未端到端跑过**：
+（`KEK-selfhosted-compat` §八）。初验前，已有证据分为三段：
 
 1. 库级测试：`crates/db/tests/kek_rewrap.rs` 9 个测试覆盖中断续跑、部分失败
    保留已提交租户（REWRAP-9）、验证失败不写行、触发器作废探针、受限角色边界。
@@ -21,10 +25,8 @@
 3. 备份点：阶段 7 固化了重包前 PostgreSQL 备份点（dump + roles.sql，离机副本，
    双端哈希一致），但该备份从未被用于「恢复 → 注入 → 重包」的链路。
 
-此外 `tgm kek-rewrap` 的 CLI 外壳（`--source-backend`/`--target-backend` 配置预检、
-`--dry-run` / `--execute --approval-ref`、`--max-rows` 停止标志）只在库函数层被测，
-CLI 本身没有对着有行的数据库跑过。生产 `identity_secrets` 为 0 行，这条缺口只能
-在隔离环境用合成数据补——这也是生产执行前的最后一次全链预演。
+开发机初验用合成数据覆盖 CLI 的默认只读模式、`--execute --approval-ref` 和
+`--max-rows`，以及故障后的数据库状态。生产备份的可恢复性由独立复核裁决。
 
 ## 二、现状约束（已核对 `cloud/dev@7579092`）
 
@@ -44,45 +46,34 @@ CLI 本身没有对着有行的数据库跑过。生产 `identity_secrets` 为 0
 
 ### 3.1 演练环境（全部隔离，零生产写入）
 
-在登记生产系统上以临时 docker compose 栈搭建，项目名带随机后缀：
-
-- **隔离 PostgreSQL**：与生产同版本大版本（17），从阶段 7 备份点恢复——先验证
-  备份可恢复（演练的副产品），再作为演练库。
-- **隔离 OpenBao**：`openbao/openbao:2.7.3`（与生产同版本，镜像
-  `sha256:ba4b133e…`，见 `KEK-selfhosted-compat` §6.3），dev 模式、只绑回环。
-  新建两把 Transit key：`drill-src`（v1，模拟旧代次）与 `drill-dst`（v1，目标），
-  均为 `derived=true`、`convergent_encryption=false`；各配一个短期
-  encrypt+decrypt token。
-- **合成租户与身份**：造 3 个合成租户（`drill-*` 前缀）各 1–2 个身份行，
-  `identity_secrets` 的 `dek_ciphertext` 用 `drill-src:v1` 包裹。数据全部合成，
-  不导入任何真实租户内容。
-
-红线：不使用生产 OpenBao、生产 `tgm-kek`、生产 token、生产数据库；不改动生产
-栈的任何容器、服务或文件；备份文件在恢复后不回写原位置。
+开发机使用带随机名称的临时 PostgreSQL 17.11 和 OpenBao 2.7.3 容器。
+两者共享无外网的网络空间，仅通过容器内回环访问。演练使用合成密文、自签 CA
+与独立服务端证书、临时 `EnvKek` 和带短期 token 的目标 Transit key
+`drill-dst:v1`（`derived=true`、`convergent_encryption=false`）。
 
 ### 3.2 演练步骤（新增 `scripts/kek-rewrap-isolated-drill.py`）
 
-1. 恢复备份 → `pg_restore` 进隔离库，断言迁移表完整。
-2. 注入合成旧密文：以隔离 OpenBao 的 `drill-src:v1` wrap DEK，写
-   `identity_secrets`，记录每行 `kek_id`。
-3. `tgm kek-rewrap --dry-run`：断言 scanned 计数、0 写入、
-   `TGM_DB_URL_KEK_REWRAP` 走 `kek_rewrap` 受限角色（`SELECT current_user` 断言）。
+1. 对新建隔离库执行 `tgm migrate`，核对迁移 0065 已应用。
+2. 注入三个租户共五条合成凭据，源端为 `local:env:v1`，确认旧凭据可读。
+   生成包含这批旧密文的合成备份，保存凭据、探针和迁移账本基线。
+3. 以 `--source-backend env --target-backend openbao` 运行 `tgm kek-rewrap`。
+   默认只读应扫描五行、改写零行。核对 `app_user` 和执行时缺少 `--approval-ref` 均被拒绝。
 4. `--execute --approval-ref <演练编号> --max-rows 2`：断言第一批提交、
    停止标志置位、剩余行仍为旧 `kek_id`。
-5. 续跑（`--max-rows` 放大）：断言只处理剩余行，全部换为 `drill-dst:v1`。
-6. 可读性：用目标后端逐行解 DEK 并核对与注入时一致；用源后端解必须
-   `KekMismatch`。
-7. 探针副作用：断言重包后目标探针代次被触发器作废（复用
-   `rewrap_invalidates_target_probes_via_the_trigger` 的断言形状）。
-8. 失败关闭：seal 隔离 OpenBao，重跑必须失败且不留半行（事务边界）。
-9. 旧备份可读：演练库被破坏后重新从备份恢复，断言旧 `drill-src:v1` 行原样可读
-   ——对应生产回滚形状（恢复备份点即回滚）。
-10. 销毁：移除容器、卷、网络、临时 key/token 与中间文件；输出汇总报告。
+5. 保留待重包行时 seal 隔离 OpenBao，核对执行失败且行和探针快照不变。
+6. 解封后续跑，断言只处理剩余三行。经目标 Transit 解包后核对全部五条原始凭据，
+   再重跑确认零行改写。
+7. 通过 `pg_restore` 恢复合成备份，核对迁移账本、旧密文和探针与基线一致，
+   使用源 KEK 读回五条合成凭据。
+8. 布置后续租户的合成坏行，确认该租户事务回滚且此前提交保留。
+9. 核对各批次的探针快照。已重包行对应目标的代次须推进一次，状态须为
+   `PENDING`，旧结果须清空。此判据失败时演练整体返回失败。
+10. 清理本轮容器和临时材料，输出汇总报告。
 
 ### 3.3 输出
 
-- 演练报告归档 `docs/plan/evidence/`：每步结果、备份恢复耗时、演练用备份副本的
-  SHA-256（与阶段 7 清单比对）、清理记录。
+- 演练报告归档 `docs/plan/evidence/`，记录源码版本、各步结果、合成备份 SHA-256
+  与清理结果。阶段 7 生产备份的哈希及恢复结果由获批复核单独登记。
 - 报告结论写回执行方案 §十一：`rewrap_isolated_e2e_drill=pass/fail`。
 
 ## 四、不做什么
@@ -95,9 +86,10 @@ CLI 本身没有对着有行的数据库跑过。生产 `identity_secrets` 为 0
 
 ## 五、验证
 
-- 新增脚本本身在控制机（172.20.66.24）无生产环境可跑，验证发生在登记生产系统
-  的隔离栈内；脚本遵循 `scripts/openbao-ops-acceptance.mjs` 的清理纪律
-  （结束移除本轮全部容器、卷、网络与临时凭据）。
+- 开发机准备固定版本镜像、Python 的 `cryptography` 模块、OpenSSL 与
+  同源码构建的 Linux `tgm`，运行
+  `python3 scripts/kek-rewrap-isolated-drill.py --binary target/debug/tgm`。
+  Rocky 复验沿用同一合成数据场景，执行窗口由维护人独立批准。
 - 触及 `scripts/`（保护路径）：本提案批准后，实现经 `scripts/ai-driver/ai-gates.sh`
   全量，数据库卡口由驱动重跑裁决。
 - 演练成功判据：3.2 第 3–9 步全部通过且第 10 步清理后无残留。
@@ -110,10 +102,9 @@ CLI 本身没有对着有行的数据库跑过。生产 `identity_secrets` 为 0
 
 ## 七、批准后的顺序
 
-1. 批准本提案 → 实现 `scripts/kek-rewrap-isolated-drill.py` 与配套断言，
-   卡口全绿后合入。
-2. 在登记生产系统执行演练（需维护人在会话内给窗口批准；沿用阶段 5 的自动读
-   shares 方式不适用——演练用隔离 OpenBao，独立初始化，shares 随栈销毁）。
+1. 开发机初验后按 `KEK-rewrap-probe-rls` 修复并复验通过，随本提交合入。
+2. 取得窗口批准后在 Rocky 复验合成流程。需读取阶段 7 生产备份时，按独立授权
+   在受控隔离环境恢复对应副本。
 3. 归档演练报告，更新执行方案 §十一。
-4. 此后生产重包的前置仅剩「真实身份凭据入库」；届时按
-   `生产KEK重包授权模板` 申请阶段 A（dry-run）与阶段 B（执行）。
+4. 按生产授权模板复核具体旧 `kek_id` 的存量、旧 KEK 的可用性、备份可恢复性和回滚条件，
+   再申请阶段 A（dry-run）与阶段 B（执行）。新入库的 OpenBao 密文无需向当前 key 重包。

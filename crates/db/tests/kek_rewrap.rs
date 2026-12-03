@@ -448,46 +448,71 @@ async fn rewrap_invalidates_target_probes_via_the_trigger(admin: PgPool) {
     let (app, admin) = support::pools(admin).await;
     let tenant = seed_tenant(&admin, "rewrap-probe", 6808).await;
     let identity = seed_identity(&admin, tenant).await;
-    // 目标频道挂在发送身份上：重包后 0025/0053 触发器必须推进探针代次
-    sqlx::query(
-        "INSERT INTO target_channels (tenant_id, sender_identity_id, tg_chat_id)
-         VALUES ($1, $2, 990001)",
-    )
-    .bind(tenant)
-    .bind(identity)
-    .execute(admin.raw())
-    .await
-    .expect("建目标频道失败");
-    let generation_before: i64 =
-        sqlx::query_scalar("SELECT probe_generation FROM target_channels WHERE tenant_id = $1")
-            .bind(tenant)
-            .fetch_one(admin.raw())
-            .await
-            .expect("取代次失败");
-
+    let other_tenant = seed_tenant(&admin, "rewrap-probe-other", 6809).await;
+    let other_identity = seed_identity(&admin, other_tenant).await;
     let source = RenamedKek::new(OLD_KEK_B64, "old:backend:v1");
     let target = RenamedKek::new(NEW_KEK_B64, "new:backend:v1");
     store(&app, &source, tenant, identity, b"token-probe").await;
 
+    sqlx::query(
+        "INSERT INTO target_channels
+            (tenant_id, sender_identity_id, tg_chat_id, probe_state, can_send, checked_at,
+             content_protected, bot_role, probe_generation)
+         VALUES ($1, $2, 990001, 'SUCCEEDED', true, now(), false, 'administrator', 7),
+                ($3, $4, 990002, 'SUCCEEDED', true, now(), false, 'administrator', 11)",
+    )
+    .bind(tenant)
+    .bind(identity)
+    .bind(other_tenant)
+    .bind(other_identity)
+    .execute(admin.raw())
+    .await
+    .expect("建目标频道失败");
+
     let rewrap = rewrap_pool(&admin).await;
+    support::assert_role(&rewrap, "kek_rewrap").await;
+    support::assert_not_bypassrls(&rewrap).await;
     let report = kek_rewrap::run(&rewrap, &source, &target, true, 100)
         .await
         .expect("重包失败");
     assert_eq!(report.rewrapped, 1);
 
-    let (generation_after, state): (i64, String) = sqlx::query_as(
-        "SELECT probe_generation, probe_state FROM target_channels WHERE tenant_id = $1",
+    let probes: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT probe_generation, probe_state,
+                can_send IS NULL AND checked_at IS NULL AND content_protected IS NULL AND bot_role IS NULL
+           FROM target_channels
+          ORDER BY tenant_id",
     )
-    .bind(tenant)
-    .fetch_one(admin.raw())
+    .fetch_all(admin.raw())
     .await
-    .expect("取代次失败");
+    .expect("取探针状态失败");
     assert_eq!(
-        generation_after,
-        generation_before + 1,
-        "重包必须触发目标探针代次推进"
+        probes,
+        [
+            (8, "PENDING".to_owned(), true),
+            (11, "SUCCEEDED".to_owned(), false),
+        ],
+        "重包必须只推进当前身份的探针代次并清空旧结果"
     );
-    assert_eq!(state, "PENDING", "探针必须重置为待检");
+
+    let mut tx = rewrap.begin().await.expect("开启租户事务失败");
+    let without_context: i64 =
+        sqlx::query_scalar("SELECT count(probe_generation) FROM target_channels")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("查询无上下文的目标失败");
+    assert_eq!(without_context, 0);
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(tenant.get().to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("设置上下文失败");
+    let visible: Vec<TenantId> = sqlx::query_scalar("SELECT tenant_id FROM target_channels")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("查询当前租户的目标失败");
+    assert_eq!(visible, [tenant]);
+    tx.rollback().await.expect("结束租户事务失败");
 }
 
 #[sqlx::test(migrations = "../../migrations-test")]
