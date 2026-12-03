@@ -32,6 +32,8 @@ DB_NAME="$(psql "$TGM_DB_URL_OWNER" -At -q -v ON_ERROR_STOP=1 -c 'SELECT current
   exit 1
 }
 
+REWRAP_PROBE_SCOPE="tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::bigint"
+
 # 破坏用例。选择标准是「只碰一处」—— 碰得越少，第 2 条判据才越有意义。
 # 大部分落在 keywords 上：它是最普通的甲类表，没有任何破例，改它不会牵动别的断言。
 declare -A BREAK=(
@@ -49,6 +51,8 @@ declare -A BREAK=(
   [C17]="GRANT SELECT (name) ON tenants TO tenant_purge_batcher;"
   # 多授一列：重包角色只应看到三列，给它 nonce 的 SELECT 必须恰好只有 C18 红
   [C18]="GRANT SELECT (nonce) ON identity_secrets TO kek_rewrap;"
+  [C18-probe-missing]="DROP POLICY kek_rewrap_probe_read ON target_channels;"
+  [C18-probe-wide]="ALTER POLICY kek_rewrap_probe_read ON target_channels USING ($REWRAP_PROBE_SCOPE OR tenant_id IS NOT NULL);"
   [A2a]="ALTER ROLE app_user BYPASSRLS;"
   [A2b]="ALTER TABLE keywords OWNER TO app_user;"
   # NOT VALID：不加的话新约束要校验现有行，而会话里没有 app.tenant_id，
@@ -111,6 +115,8 @@ declare -A UNDO=(
   [C16]="REVOKE UPDATE ON tenants FROM tenant_purge_finalizer;"
   [C17]="REVOKE SELECT (name) ON tenants FROM tenant_purge_batcher;"
   [C18]="REVOKE SELECT (nonce) ON identity_secrets FROM kek_rewrap;"
+  [C18-probe-missing]="CREATE POLICY kek_rewrap_probe_read ON target_channels FOR SELECT TO kek_rewrap USING ($REWRAP_PROBE_SCOPE);"
+  [C18-probe-wide]="ALTER POLICY kek_rewrap_probe_read ON target_channels USING ($REWRAP_PROBE_SCOPE);"
   [A2a]="ALTER ROLE app_user NOBYPASSRLS;"
   # 改回 owner **不还原受赠权限**。实测：ALTER TABLE keywords OWNER TO app_user
   # 之后 relacl 里 app_user 那条受赠条目消失了（被并进 owner 条目），
@@ -154,7 +160,8 @@ declare -A AS_SUPER=([A2a]=1 [A2b]=1 [A8]=1 [C5]=1)
 #             必然同时触发 A1。两条断言从不同角度抓同一个事实，是冗余而非耦合
 declare -A ALSO=([A2b]="A1")
 
-ORDER=(MAIN A1 A2a A2b A3 A4 A5 A6 A7 A8 A9 C1 C4 C2 C6 C7 C5 C8 C9 C10 C11 C12 C13 C14 C15 C16 C17 C18)
+declare -A ASSERTION=([C18-probe-missing]=C18 [C18-probe-wide]=C18)
+ORDER=(MAIN A1 A2a A2b A3 A4 A5 A6 A7 A8 A9 C1 C4 C2 C6 C7 C5 C8 C9 C10 C11 C12 C13 C14 C15 C16 C17 C18 C18-probe-missing C18-probe-wide)
 
 psql_do() {  # $1=sql  $2=1 表示以超级用户身份
   if [ "${2:-}" = "1" ]; then
@@ -365,7 +372,7 @@ for id in "${ORDER[@]}"; do
     exit 1
   fi
 
-  expect="$(printf '%s\n' "$id" ${ALSO[$id]:-} | sort | tr '\n' ' ' | sed 's/ *$//')"
+  expect="$(printf '%s\n' "${ASSERTION[$id]:-$id}" ${ALSO[$id]:-} | sort | tr '\n' ' ' | sed 's/ *$//')"
 
   if [ $rc -eq 0 ]; then
     echo "✗ $id 破坏后仍然 exit=0 —— 这条断言是坏的，它查不到任何东西"

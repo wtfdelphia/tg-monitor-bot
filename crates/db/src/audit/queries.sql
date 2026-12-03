@@ -1839,8 +1839,8 @@ SELECT reason::text FROM violations;
 -- 形状照 C8：属性、成员关系、对象所有权、表级/列级权限精确比对。
 -- 触发器链（0053 invalidate_identity_target_probes，SECURITY INVOKER）以本角色
 -- 身份执行，因此额外锁定它读 tenants.status 与更新 target_channels 探针列的
--- 最小集合，以及两条（且仅两条）限定租户上下文的定向策略。
--- 双遍反证：额外授予 identity_secrets.nonce 的 SELECT 必须仅 C18 报红
+-- 最小集合，以及三条限定租户上下文的定向策略。
+-- 双遍反证：额外授予 identity_secrets.nonce 读取、删除探针读策略或放宽其范围均须仅 C18 报红
 -- （见 audit-double-pass.sh）。
 WITH rewriter AS (
   SELECT * FROM pg_roles WHERE rolname = 'kek_rewrap'
@@ -1868,6 +1868,12 @@ WITH rewriter AS (
          ('target_channels', 'checked_at', 'UPDATE'),
          ('target_channels', 'content_protected', 'UPDATE'),
          ('target_channels', 'bot_role', 'UPDATE')
+), expected_policies(tbl, name, command) AS (
+  VALUES ('identities', 'kek_rewrap_read', 'r'),
+         ('target_channels', 'kek_rewrap_probe_read', 'r'),
+         ('target_channels', 'kek_rewrap_probe_invalidate', 'w')
+), tenant_scope AS (
+  SELECT '(tenant_id = (NULLIF(current_setting(''app.tenant_id''::text, true), ''''::text))::bigint)' AS predicate
 ), violations AS (
   SELECT 'kek_rewrap 缺失或属性不符' AS reason
    WHERE NOT EXISTS (SELECT 1 FROM rewriter WHERE rolcanlogin AND NOT
@@ -1920,25 +1926,20 @@ WITH rewriter AS (
    WHERE c.relkind = 'S' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
      AND has_sequence_privilege(r.oid, c.oid, privilege)
   UNION ALL
-  -- 策略：恰好两条（identities 读、target_channels 更新），都限定角色与租户上下文
-  SELECT '策略缺失或不符: ' || expected.label
-    FROM rewriter r CROSS JOIN (VALUES
-      ('identities.kek_rewrap_read', 'identities', 'kek_rewrap_read', 'r'),
-      ('target_channels.kek_rewrap_probe_invalidate', 'target_channels', 'kek_rewrap_probe_invalidate', 'w')
-    ) expected(label, tbl, name, command)
+  SELECT '策略缺失或不符: ' || expected.tbl || '.' || expected.name
+    FROM rewriter r CROSS JOIN expected_policies expected CROSS JOIN tenant_scope scope
    WHERE NOT EXISTS (SELECT 1 FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = 'public' AND c.relname = expected.tbl AND p.polname = expected.name
-        AND p.polcmd = expected.command AND p.polpermissive AND p.polroles = ARRAY[r.oid]::oid[]
-        AND coalesce(pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)) LIKE '%app.tenant_id%')
+        AND p.polcmd::text = expected.command AND p.polpermissive AND p.polroles = ARRAY[r.oid]::oid[]
+        AND pg_get_expr(p.polqual, p.polrelid) = scope.predicate
+        AND pg_get_expr(p.polwithcheck, p.polrelid) IS NOT DISTINCT FROM
+          CASE WHEN expected.command = 'w' THEN scope.predicate END)
   UNION ALL
-  SELECT '策略数量或恒真性不符: ' || coalesce(p.polname, '(数量错误)')
-    FROM rewriter r LEFT JOIN pg_policy p ON r.oid = ANY (p.polroles)
-   WHERE (SELECT count(*) FROM pg_policy p2 WHERE r.oid = ANY (p2.polroles)) <> 2
-      OR EXISTS (SELECT 1 FROM pg_policy p3 WHERE r.oid = ANY (p3.polroles)
-          AND (coalesce(pg_get_expr(p3.polqual, p3.polrelid), pg_get_expr(p3.polwithcheck, p3.polrelid)) IS NULL
-               OR pg_get_expr(p3.polqual, p3.polrelid) IN ('true', '(true)')
-               OR pg_get_expr(p3.polwithcheck, p3.polrelid) IN ('true', '(true)')))
+  SELECT '重包角色策略数量不符'
+    FROM rewriter r
+   WHERE (SELECT count(*) FROM pg_policy p WHERE r.oid = ANY (p.polroles)) <>
+         (SELECT count(*) FROM expected_policies)
   UNION ALL
   SELECT '必要列缺失: ' || allow.tbl || '.' || allow.col FROM allowed_columns allow
    WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
