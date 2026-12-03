@@ -154,10 +154,6 @@ fn role_example(role: &str) -> Result<String> {
         .map(|line| {
             let (name, value) = line.split_once('=').unwrap_or((line, ""));
             let replacement = match name {
-                "TGM_KMS_KEY_ARN" => {
-                    "arn:aws:kms:ap-southeast-2:123456789012:key/test-key".to_owned()
-                }
-                "AWS_CONFIG_FILE" => "/nonexistent/tgm-test-aws-config".to_owned(),
                 "TGM_CONTROL_BOT_IDENTITY_ID"
                 | "TGM_DATA_BOT_IDENTITY_ID"
                 | "TGM_OIDC_BOT_ID"
@@ -301,12 +297,12 @@ fn native_files_reject_bad_values_sizes_and_relative_paths() -> Result<()> {
     for (name, value) in [
         ("TGM_PROFILE", "private-credential"),
         ("TGM_DB_URL_APP", "private-credential"),
-        ("TGM_KMS_KEY_ARN", "private-credential"),
+        ("TGM_OPENBAO_TOKEN", ""),
+        ("TGM_OPENBAO_ADDR", "http://127.0.0.1:8200"),
+        ("TGM_OPENBAO_KEY_VERSION", "0"),
         ("TGM_OIDC_ALG", "private-credential"),
         ("TGM_CONTROL_BOT_IDENTITY_ID", "private-credential"),
         ("TGM_LISTEN_ADDR", "private-credential"),
-        ("AWS_CONFIG_FILE", "relative/private-credential"),
-        ("AWS_EC2_METADATA_DISABLED", "false"),
         ("RUST_LOG", "private-credential"),
     ] {
         let contents: String = role_example("control-plane")?
