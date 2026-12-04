@@ -1,0 +1,35 @@
+# 三个核心指标告警，逐条对应 docs/design/ops/01-上线就绪与运维.md §3.1。
+# 阈值是初始值；真实流量出现后按分布调整并在本文件登记版本。
+groups:
+  - name: tgm-core
+    rules:
+      - alert: TgmIngestLatencyHigh
+        expr: histogram_quantile(0.99, sum by (le) (rate(tgm_ingest_latency_seconds_bucket[5m]))) > 60
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "采集延迟 P99 超过 60s 已持续 5 分钟"
+      - alert: TgmDeliveryDeadRatioHigh
+        # tgm_delivery_dead_ratio 是应用内按租户的 1 小时滚动窗口口径；
+        # 规则侧加 15 分钟 for 做稳定性确认，不缩短窗口口径。
+        expr: tgm_delivery_dead_ratio > 0.05
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "租户 {{ $labels.tenant_id }} 投递失败率超过 5%"
+      - alert: TgmDeliveryQueueDeep
+        expr: tgm_delivery_queue_depth > 10000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "投递队列深度超过 10000 已持续 10 分钟"
+      - alert: TgmMetricsScrapeDown
+        expr: up{job="tgm-control-plane"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TGM 指标端点抓取失败已持续 2 分钟"

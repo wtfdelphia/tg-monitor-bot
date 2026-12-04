@@ -1,0 +1,11 @@
+[Unit]
+Description=TGM alert receipt recorder (loopback only, G5)
+After=default.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/opt/tgm-alerting/receipt/receipt.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

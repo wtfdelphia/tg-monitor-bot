@@ -1,0 +1,11 @@
+route:
+  receiver: tgm-receipt
+  group_by: [alertname, tenant_id]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+receivers:
+  - name: tgm-receipt
+    webhook_configs:
+      - url: http://127.0.0.1:9095/alerts
+        send_resolved: true
