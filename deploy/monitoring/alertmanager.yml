@@ -4,8 +4,19 @@ route:
   group_wait: 10s
   group_interval: 1m
   repeat_interval: 1h
+  routes:
+    # 站外演练专用：带 relay=external 标签的告警经中继发到受控测试频道；
+    # 生产规则告警不带该标签，路由不受影响。
+    - receiver: tgm-receipt-external
+      matchers:
+        - relay="external"
+      continue: false
 receivers:
   - name: tgm-receipt
     webhook_configs:
       - url: http://127.0.0.1:9095/alerts
+        send_resolved: true
+  - name: tgm-receipt-external
+    webhook_configs:
+      - url: http://127.0.0.1:9096/alerts
         send_resolved: true

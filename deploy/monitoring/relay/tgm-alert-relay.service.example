@@ -1,0 +1,12 @@
+[Unit]
+Description=TGM alert external relay via designated acceptance bot (loopback listener)
+After=default.target
+
+[Service]
+EnvironmentFile=%h/.config/tgm-alerting/external.env
+ExecStart=/usr/bin/python3 %h/.local/opt/tgm-alerting/relay/relay.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
