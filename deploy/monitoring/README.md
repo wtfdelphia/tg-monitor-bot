@@ -11,10 +11,14 @@
 | Prometheus | `127.0.0.1:9091` | 抓取 `9090`，评估告警规则 |
 | Alertmanager | `127.0.0.1:9093` | 接收 Prometheus 告警，转发 webhook |
 | 回执接收服务（`receipt/receipt.py`） | `127.0.0.1:9095` | 记录告警投递回执到 `~/.local/state/tgm-alert-receipt/receipts.jsonl` |
+| 站外中继服务（`relay/relay.py`） | `127.0.0.1:9096` | 承接带 `relay=external` 标签的演练告警，经专用验收 Bot 发送到受控测试频道，回执记录到 `external-receipts.jsonl` |
 
-所有组件只绑定回环地址，不对外网、不对租户暴露；webhook 目标是
-`http://127.0.0.1:9095/alerts`，不产生任何站外调用。本栈不引入
-Telegram 外呼、不访问 KMS/S3/Redis。
+所有组件只绑定回环地址，不对外网、不对租户暴露；回环回执的 webhook 目标是
+`http://127.0.0.1:9095/alerts`。站外中继（`127.0.0.1:9096`）是唯一的出站调用点，
+仅把带 `relay=external` 标签的演练告警经专用验收 Bot 发送到受控测试频道；
+生产规则告警不带该标签，不经过中继。中继凭据来自
+`~/.config/tgm-alerting/external.env`（`0600`，模板见 `relay/external.env.example`），
+不写入回执与日志。本栈不访问 KMS/S3/Redis。
 
 ## 告警规则与判据
 
@@ -36,4 +40,6 @@ Telegram 外呼、不访问 KMS/S3/Redis。
 目标机 `~/.local/opt/tgm-alerting/`（与本目录逐文件一致），
 compose 工程名 `tgm-alerting-20261204`；回执服务为
 `~/.config/systemd/user/tgm-alert-receipt.service`（unit 模板见
-`receipt/tgm-alert-receipt.service.example`）。
+`receipt/tgm-alert-receipt.service.example`）；中继服务为
+`~/.config/systemd/user/tgm-alert-relay.service`（unit 模板见
+`relay/tgm-alert-relay.service.example`）。
