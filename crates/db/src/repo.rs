@@ -4072,14 +4072,22 @@ pub async fn enqueue_delivery_tasks(
 
             sqlx::query(
                 r#"
+                WITH projection AS MATERIALIZED (
+                    SELECT canonical_event_id
+                      FROM tenant_events
+                     WHERE tenant_id = $1 AND id = $3
+                ), event_ids AS MATERIALIZED (
+                    SELECT canonical_event_id AS id FROM projection
+                    UNION
+                    SELECT member.member_event_id
+                      FROM projection
+                      JOIN media_group_members AS member
+                        ON member.group_event_id = projection.canonical_event_id
+                )
                 UPDATE canonical_events AS ce
                    SET matched_any = ce.matched_any OR $2
-                  FROM tenant_events AS te
-                 WHERE te.tenant_id = $1
-                   AND te.id = $3
-                   AND (ce.id = te.canonical_event_id OR ce.id IN (
-                       SELECT member_event_id FROM media_group_members
-                        WHERE group_event_id = te.canonical_event_id))
+                  FROM event_ids
+                 WHERE ce.id = event_ids.id
                 "#,
             )
             .bind(tenant.get())
