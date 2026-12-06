@@ -161,3 +161,13 @@ G3 校验要求同时提供 WP-8 清单，并拒绝 G3 中 WP-8 状态与 WP-8 �
 本次只收口候选发布子阶段，不重复 Rocky 目标机验收，不改变 CentOS 7 `-SECCOMP` 的
 fail-closed 结论，不连接生产服务、不启用生产 timer、不执行真实租户清理，也不主动制造
 FloodWait。PRE-009/PRE-012 的整体 backlog 状态、G3、G4 和 WP-8 的总体裁决保持不变。
+
+## 2026-12-05：G5-rule-throughput
+
+沿用 `docs/plan/proposals/G5-rule-throughput.md` 作为变更记录，不另建 OpenSpec 框架。
+Bridge Plan：先以受限角色定位原更新的扫描范围，再只替换该 SQL；按提案 §三、§四核对
+事务、锁、租户边界、媒体组和强杀恢复，并对同一隔离夹具跑规则层 A/B。
+
+spec-compliance-check、openspec-verify-change 和 verification-before-completion 的
+等价检查见 [隔离定位记录 §四](../docs/plan/evidence/G5-规则处理吞吐隔离定位-2026-12-05.md#四修复后的规则层对照)。
+无迁移、权限、产品判据或部署路径变化，不改入口 README、AGENTS 或冻结规格。

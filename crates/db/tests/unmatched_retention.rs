@@ -506,6 +506,109 @@ async fn group_member_and_downloading_references_outlive_projection_cleanup(
 }
 
 #[sqlx::test(migrations = "../../migrations-test")]
+async fn enqueue_preserves_shared_match_for_group_and_members(injected: PgPool) -> TestResult {
+    let (app, _, admin, free, pro, identity) = setup(injected).await?;
+    support::assert_not_bypassrls(&app).await;
+    activate_tenant(&admin, pro).await?;
+    let group = seed_event(admin.raw(), identity, 1, "1 hour").await?;
+    let first_member = seed_event(admin.raw(), identity, 2, "1 hour").await?;
+    let second_member = seed_event(admin.raw(), identity, 3, "1 hour").await?;
+    seed_event(admin.raw(), identity, 4, "1 hour").await?;
+    sqlx::query(
+        "UPDATE canonical_events SET event_type='MEDIA_GROUP_COMPLETED', media_group_id='album' WHERE id=$1",
+    )
+    .bind(group)
+    .execute(admin.raw())
+    .await?;
+    sqlx::query("UPDATE canonical_events SET media_group_id='album' WHERE id IN ($1,$2)")
+        .bind(first_member)
+        .bind(second_member)
+        .execute(admin.raw())
+        .await?;
+    sqlx::query(
+        "INSERT INTO media_group_members (group_event_id,member_event_id,position) VALUES ($1,$2,0),($1,$3,1)",
+    )
+    .bind(group)
+    .bind(first_member)
+    .bind(second_member)
+    .execute(&app)
+    .await?;
+    let matching_projection = projection(&app, free, group).await?;
+    let other_projection = projection(&app, pro, group).await?;
+    assert!(matches!(
+        repo::enqueue_delivery_tasks(&app, pro, matching_projection, &[], &[]).await,
+        Err(repo::EnqueueError::EventUnavailable)
+    ));
+
+    let sender: tgm_core::ids::IdentityId = sqlx::query_scalar(
+        "INSERT INTO identities (kind,tenant_id) VALUES ('bot',$1) RETURNING id",
+    )
+    .bind(free)
+    .fetch_one(admin.raw())
+    .await?;
+    let (target_ref, rule_id): (i64, i64) = sqlx::query_as(
+        "WITH target AS (
+             INSERT INTO target_channels (tenant_id,tg_chat_id,sender_identity_id)
+             VALUES ($1,-1002,$2) RETURNING id
+         ), keyword AS (
+             INSERT INTO keywords (tenant_id,word) VALUES ($1,'album') RETURNING id
+         ), rule AS (
+             INSERT INTO rules (tenant_id,keyword_id,target_ref)
+             SELECT $1,keyword.id,target.id FROM keyword,target RETURNING id,target_ref
+         )
+         INSERT INTO rule_versions (tenant_id,rule_id,version,snapshot)
+         SELECT $1,id,1,'{}'::jsonb FROM rule
+         RETURNING (SELECT target_ref FROM rule),rule_id",
+    )
+    .bind(free)
+    .bind(sender)
+    .fetch_one(admin.raw())
+    .await?;
+    let task = repo::DeliveryTaskInput {
+        rule_id,
+        rule_version: 1,
+        target_tg_chat_id: -1002,
+        target_ref,
+        sender_identity_id: sender,
+        notification_fingerprint: "album-match".to_owned(),
+        action: "COPY".to_owned(),
+        payload_snapshot: serde_json::json!({
+            "source": {"tg_chat_id": -1001, "tg_message_id": 1, "media_type": null},
+            "message": {"text": "album", "parse_mode": "HTML"}
+        }),
+        media_relay: false,
+        dead_error_code: None,
+    };
+    let writes = repo::enqueue_delivery_tasks(
+        &app,
+        free,
+        matching_projection,
+        &["album".to_owned()],
+        &[task],
+    )
+    .await?;
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].inserted);
+    process_unmatched(&app, pro, other_projection).await?;
+
+    let marked: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM canonical_events WHERE matched_any ORDER BY id")
+            .fetch_all(admin.raw())
+            .await?;
+    assert_eq!(marked, vec![group, first_member, second_member]);
+    let processed: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT id,matched FROM tenant_events WHERE processed_at IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(admin.raw())
+    .await?;
+    assert_eq!(
+        processed,
+        vec![(matching_projection, true), (other_projection, false)]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations-test")]
 async fn real_enqueue_and_fanout_hold_lifecycle_until_row_wait_finishes(
     injected: PgPool,
 ) -> TestResult {
