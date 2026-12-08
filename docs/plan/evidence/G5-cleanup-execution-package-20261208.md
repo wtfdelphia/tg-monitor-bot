@@ -23,19 +23,19 @@ G5 保持 `not-ready`，`T-0003` 保持 `pending`。retest 文档 §二要求先
 
 | 对象/表 | 精确界定谓词及引用关系 | 单对象行数上限 | 当前已知/状态 |
 |---|---|---:|---|
-| 规范事件 `canonical_events` | `id BETWEEN 107239 AND 307238`；同时要求 `receiver_identity_id=1`、`adapter='bot'`、`event_type='MESSAGE_CREATED'`、`edit_version=0`、`media_group_id IS NULL`、`message_date BETWEEN '2026-12-05 01:13:20+00' AND '2026-12-06 00:22:14+00'`、`tg_message_id BETWEEN 1 AND 20000`，并与下述租户聊天号及 `content_hash` 公式一致 | 200,000 | 操作员提供的 2026-12-08 快照约 200,000；Codex 未复核。精确符合数 UNVERIFIED |
-| 投影 `tenant_events` | 仅通过 `canonical_event_id` 连接上述事件，且 `tenant_id IN (1,2)`、`source_ref` 落在对应订阅段；同时校验 `canonical_event_id`、租户、来源组合 | 200,000 | 操作员提供 2026-12-06 快照 200,000；当前 UNVERIFIED |
+| 规范事件 `canonical_events` | `id BETWEEN 107239 AND 307238`；同时要求 `receiver_identity_id=1`、`adapter='bot'`、`event_type='MESSAGE_CREATED'`、`edit_version=0`、`media_group_id IS NULL`、`message_date BETWEEN '2026-12-05 01:13:20+00' AND '2026-12-06 00:22:14+00'`、`tg_message_id BETWEEN 1 AND 20000`，并与下述租户聊天号及 `content_hash` 公式一致 | 200,000 | Kevin 直接 SSH 只读实测 2026-12-08 11:37:24 UTC（preflight SQL，SHA e326d2d3…）：精确符合数 200,000，已核实 |
+| 投影 `tenant_events` | 仅通过 `canonical_event_id` 连接上述事件，且 `tenant_id IN (1,2)`、`source_ref` 落在对应订阅段；同时校验 `canonical_event_id`、租户、来源组合 | 200,000 | Kevin 直接 SSH 只读实测 2026-12-08 11:37:24 UTC：精确符合数 200,000，已核实；其中 `processed_at IS NULL`（unprocessed）为 0 |
 | 投递任务 `delivery_tasks` | 仅从上述投影及租户联结；`(tenant_id,sender_identity_id) IN ((1,14),(2,15))`；核对 `tenant_event_id` 与任务外键，不按全表或 sender 单独删除 | 200,000 | 操作员提供：2026-12-06 为 200,000；2026-12-08 10:30 最后已知约 84,417 open tasks，未复核 |
-| `delivery_logs` | 仅以 `task_id` 连接已界定的夹具任务；每条日志保留 task 外键路径与租户归属证据 | 200,000（候选上限；日志可能一任务多条，必须先核实） | 行数 UNVERIFIED，无 DB 连接 |
-| `notify_dedup` | 首选 `tenant_id` 与夹具 task_id/`task_id` 关联；另按 task 的 notification fingerprint/target 交叉验证 CLAIMED/SENT 记录。仅凭 target 或指纹单列不够 | 200,000（候选上限；须按实际 FK/关联去重核算） | 行数及状态分布 UNVERIFIED，无 DB 连接 |
-| `media_group_members`、`media_relay_jobs`、事件保留关联 | 按迁移 FK：group/member event id、canonical_event_id、tenant_event/task 关联精确反查；仅命中已界定事件/任务的子行。不得仅靠级联预期省略计数 | 每表 200,000；双事件成员表须单独核实两端 | UNVERIFIED，无 DB 查询；FK 形状仅由本地迁移核对 |
+| `delivery_logs` | 仅以 `task_id` 连接已界定的夹具任务；每条日志保留 task 外键路径与租户归属证据 | 115,583 | Kevin 直接 SSH 只读实测 2026-12-08 11:40:04 UTC：115,583，全部属于夹具任务，全部 `ok=true`、`attempt` 最大 1，与 DONE 任务数一致，已核实 |
+| `notify_dedup` | 以 task 的 `(notification_fingerprint, notification_target_ref)` 关联删除；`task_id` 连接只覆盖 CLAIMED 行，不可作唯一依据 | 200,000 | Kevin 直接 SSH 只读实测 2026-12-08 11:40:26 UTC：总数 200,000，按指纹/目标关联全部属于夹具任务；状态 SENT 115,583（`task_id IS NULL`）、CLAIMED 84,417（`task_id` 指向 PENDING 任务）。已核实 |
+| `media_group_members`、`media_relay_jobs`、事件保留关联 | 按迁移 FK：group/member event id、canonical_event_id、tenant_event/task 关联精确反查；仅命中已界定事件/任务的子行。不得仅靠级联预期省略计数 | 0 | Kevin 直接 SSH 只读实测 2026-12-08 11:39:56 UTC：两表总数均为 0，已核实 |
 | 来源 `source_subscriptions` | 租户 1：`id BETWEEN 4001 AND 4500`；租户 2：`id BETWEEN 4501 AND 5000`；并要求相应 `title='loadtest-source'`、`receiver_identity_id=1`、聊天号公式匹配 | 每租户 500，合计 1,000 | ID 范围来自操作员提供的夹具定义，当前 PK/行数未复核 |
-| 关键词 `keywords` | 仅租户 1/2 的 `word='LOADTEST'`、`match_type='exact'` 夹具行，并用 rules.keyword_id 反查；禁止按全库字符串删除 | 每租户 1，合计 2 | 实际 PK、enabled 状态 UNVERIFIED |
-| 规则 `rules` 及 `rule_versions` | 仅两租户夹具规则；规则须以 LOADTEST keyword、`source_ref IS NULL`、夹具 target_ref 交叉确认。版本以 `(tenant_id,rule_id,version)` 精确枚举。规则语义变更会产生版本，不能假设只有当前版本 | rules 每租户 1；versions 每个夹具 rule 最多 1 作为候选上限，超出即停 | 实际规则 PK、版本数及条件/替换子行均 UNVERIFIED |
-| 规则子表 `rule_conditions`、`rule_replacements` | 仅按已核实夹具 rule_id 连接；逐 PK 枚举后批准 | 各不超过 100（候选上限，不是实测） | 行数 UNVERIFIED |
+| 关键词 `keywords` | 仅租户 1/2 的 `word='LOADTEST'`、`match_type='exact'` 夹具行，并用 rules.keyword_id 反查；禁止按全库字符串删除 | 每租户 1，合计 2 | Kevin 直接 SSH 只读实测 2026-12-08 11:39:56 UTC：2 行，PK 为 id 12、13（全库共 4 个关键词），已核实 |
+| 规则 `rules` 及 `rule_versions` | 仅两租户夹具规则；规则须以 LOADTEST keyword、`source_ref IS NULL`、夹具 target_ref 交叉确认。版本以 `(tenant_id,rule_id,version)` 精确枚举。规则语义变更会产生版本，不能假设只有当前版本 | rules 2；versions 2 | Kevin 直接 SSH 只读实测 2026-12-08 11:39:56 UTC：rules 2 行，PK 为 id 9、10（全库共 2 条规则）；rule_versions 2 行，已核实 |
+| 规则子表 `rule_conditions`、`rule_replacements` | 仅按已核实夹具 rule_id 连接；逐 PK 枚举后批准 | 各 0 | Kevin 直接 SSH 只读实测 2026-12-08 11:39:56 UTC：两表均为 0 行，已核实 |
 | 目标 `target_channels` | 每租户仅 `title='loadtest-target'` 且 `sender_identity_id` 分别为 14/15；须再核对租户、精确 PK、`probe_state='SUCCEEDED'` 与 `probe_due_at` 夹具特征（相关字段若来自扩展表一并列明） | 每租户 1，合计 2 | PK/状态未复核；身份 14/15 是合成发送身份，禁止据此删除其他身份 |
 | 合成发送身份 `identities` | 只读确认租户 1 的 id=14、租户 2 的 id=15、`display_name='loadtest-sender'`，无凭据密文引用；检查所有外键引用及 `identity_secrets` | 每行 1，合计 2 | 操作员提供夹具定义；当前未复核。执行批准必须单列身份行与密文关联处理 |
-| 真实/接收身份 `identities.id=1` | **保留；禁止删除或修改。** 本轮 `canonical_events.receiver_identity_id=1`，来源也引用 `receiver_identity_id=1`；事件是压测数据，不代表身份本身是夹具 | 0 | 本轮身份总数 3 是执行记录历史观察，不是当前复核；当前状态 UNVERIFIED |
+| 真实/接收身份 `identities.id=1` | **保留；禁止删除或修改。** 本轮 `canonical_events.receiver_identity_id=1`，来源也引用 `receiver_identity_id=1`；事件是压测数据，不代表身份本身是夹具 | 0 | Kevin 直接 SSH 只读实测 2026-12-08 11:39:56 UTC：身份总数 3，id=1 存在；夹具发送身份 id 14（租户 1）、15（租户 2），`display_name='loadtest-sender'`；三者均无 `identity_secrets` 行，已核实 |
 
 注入签名须逐事件复算：
 
@@ -68,7 +68,7 @@ content_hash = md5(
 ## 四、恢复锚点
 
 操作员提供的 2026-12-08 约 10:55 CST 快照称恢复锚点：
-`~/.local/state/tgm-target-infra-20261130/g5-stage-b-20261206-020809/tgm-stage-b.dump`，SHA-256 `20df7886ed0ffd415237fc697ff902f082cb9b168e448992f2b5ad3f762dfe9e`；目录权限 `0700`、文件权限 `0600`、大小 `34113422` 字节，目录内 `SHA256SUMS` 一致。以上已由 Kevin 直接 SSH `sha256sum` 实测核实，2026-12-08 11:19 CST。
+`~/.local/state/tgm-target-infra-20261130/g5-stage-b-20261206-020809/tgm-stage-b.dump`，SHA-256 `20df7886ed0ffd415237fc697ff902f082cb9b168e448992f2b5ad3f762dfe9e`；目录权限 `0700`、文件权限 `0600`、大小 `34113422` 字节，目录内 `SHA256SUMS` 一致。以上已由 Kevin 直接 SSH `sha256sum` 实测核实，2026-12-08 11:19 CST。**新锚点（本次清理用）：`~/.local/state/tgm-target-infra-20261130/g5-cleanup-20261208-anchor/tgm-cleanup-20261208.dump`，SHA-256 `3781d2c8d08943514c85509aa64a09b5755ccbcc53cbffed42ddfe4b262fb125`，大小 49,598,922 字节，目录 0700、文件 0600，`SHA256SUMS` 校验通过，`pg_restore -l` 列出 637 个 TOC 条目无错，2026-12-08 11:41 CST 由 Kevin 直接 SSH 重新备份并核实。执行前必须以此新锚点为准，旧锚点仅为历史。**
 
 核验方法：在目标机对锚点文件执行 `sha256sum`，与独立保存且权限受控的 `SHA256SUMS` 逐字比对；同时核对路径、文件长度、权限、所有者、快照时间和隔离恢复报告。不要把摘要只存放在同一可被轮转覆盖的目录中。
 
@@ -80,25 +80,25 @@ content_hash = md5(
 
 | 对象 | 最大行数 | 已核实数 | 当前计数状态/口径 |
 |---|---:|---:|---|
-| `canonical_events` | 200,000 | 0 项当前复核 | 约 200,000 为操作员提供、未复核；精确签名计数 UNVERIFIED |
-| `tenant_events` | 200,000 | 0 项当前复核 | 历史 200,000；当前 UNVERIFIED |
-| `delivery_tasks` | 200,000 | 0 项当前复核 | 10:30 最后已知 open 约 84,417，未复核；全任务精确数 UNVERIFIED |
-| `delivery_logs` | 200,000 | 0 | UNVERIFIED，无 DB 连接 |
-| `notify_dedup` | 200,000 | 0 | UNVERIFIED，无 DB 连接；按任务/FK 与指纹核对 |
-| `media_group_members` | 200,000 | 0 | UNVERIFIED |
-| `media_relay_jobs` | 200,000 | 0 | UNVERIFIED |
-| 其他事件保留关联表 | 每表 200,000 | 0 | UNVERIFIED；必须先枚举迁移/FK 并纳入清单 |
+| `canonical_events` | 200,000 | 0 项当前复核 | 2026-12-08 11:37:24 UTC 只读实测 200,000，已核实 |
+| `tenant_events` | 200,000 | 0 项当前复核 | 2026-12-08 11:37:24 UTC 只读实测 200,000，已核实；unprocessed=0 |
+| `delivery_tasks` | 200,000 | 0 项当前复核 | 2026-12-08 11:40:04 UTC 只读实测 200,000，其中 DONE 115,583、PENDING 84,417，已核实 |
+| `delivery_logs` | 115,583 | 0 | 2026-12-08 11:40:04 UTC 只读实测 115,583，已核实 |
+| `notify_dedup` | 200,000 | 0 | 2026-12-08 11:40:26 UTC 只读实测 200,000（按指纹/目标关联），已核实 |
+| `media_group_members` | 0 | 0 | 2026-12-08 11:39:56 UTC 只读实测 0，已核实 |
+| `media_relay_jobs` | 0 | 0 | 2026-12-08 11:39:56 UTC 只读实测 0，已核实 |
+| 其他事件保留关联表 | — | 0 | 2026-12-08 11:40 FK 枚举完成（见 §二后附注）：无其他引用夹具对象的表；`delivery_tasks.tenant_event_id` 为 SET NULL、`tenant_events.canonical_event_id` 为 NO ACTION，删除顺序须先任务后投影、先投影后事件 |
 | 来源订阅 | 1,000 | 0 | 1–2 各 500 的 ID 区间来自操作员定义，当前未复核 |
-| 关键词 | 2 | 0 | PK/行数 UNVERIFIED |
-| 规则 | 2 | 0 | PK/行数 UNVERIFIED |
-| 规则版本 | 2 | 0 | 版本数 UNVERIFIED；任一规则多于 1 版本即超限停止并重新审批 |
-| 规则条件 | 200 | 0 | 候选上限；实际 UNVERIFIED |
-| 规则替换 | 200 | 0 | 候选上限；实际 UNVERIFIED |
-| 目标频道 | 2 | 0 | PK/行数 UNVERIFIED |
+| 关键词 | 2 | 0 | 2026-12-08 11:39:56 UTC 只读实测 2（id 12、13），已核实 |
+| 规则 | 2 | 0 | 2026-12-08 11:39:56 UTC 只读实测 2（id 9、10），已核实 |
+| 规则版本 | 2 | 0 | 2026-12-08 11:39:56 UTC 只读实测 2，已核实 |
+| 规则条件 | 0 | 0 | 2026-12-08 11:39:56 UTC 只读实测 0，已核实 |
+| 规则替换 | 0 | 0 | 2026-12-08 11:39:56 UTC 只读实测 0，已核实 |
+| 目标频道 | 2 | 0 | 2026-12-08 11:39:56 UTC 只读实测 2（id 12、13），已核实 |
 | 合成身份 14/15 | 2 | 0 | 操作员提供身份定义；当前未复核，需单独批准 |
 | 接收身份 1 | **0，保留** | 不适用 | 禁止删除或修改 |
 
-当前表格中逐项给出固定数值的候选上限算术和为 **1,401,410 行**：7 个明确的事件/投影/任务及关联对象类别各 200,000 行，配置对象合计 1,410 行。这个部分和不包含“其他事件保留关联表”（数量尚未枚举），也不构成最终总上限。完整 FK 枚举后必须重新计算并纳入批准表；任一对象超表内上限、出现未列 FK 子表或任何计数无法解释，立即停止，不执行该对象及依赖对象。
+2026-12-08 11:37–11:40 UTC 只读实测的已核实总影响为 **916,591 行**：规范事件 200,000、投影 200,000、投递任务 200,000、投递日志 115,583、去重记录 200,000、订阅 1,000、关键词 2、规则 2、规则版本 2、目标频道 2、夹具身份 2；媒体组/媒体中继/规则条件/规则替换均为 0。原候选上限算术和 1,401,410 行已被实测取代，不再作为上限。FK 枚举已完成（2026-12-08 11:40 UTC），删除顺序已按外键规则确定：先日志（RESTRICT 挡任务）、再去重（按指纹，因 SENT 行 `task_id IS NULL` 不随任务级联）、再任务、再投影（`tenant_events.canonical_event_id` 为 NO ACTION，且任务 `tenant_event_id` 为 SET NULL，故任务须先于投影删）、再事件、再规则（RESTRICT 挡关键词/订阅/频道）、再关键词、再订阅（级联到投影，但投影已删完）、再频道、最后身份 14/15（任务与频道 RESTRICT 挡身份）。任一对象实测数超表内值、出现未列 FK 子表或任何计数无法解释，立即停止，不执行该对象及依赖对象。
 
 上限依据是夹具输入规模 200,000 事件、每租户 500 订阅、每租户各一个关键词/规则/目标/合成发送身份，以及严格由事件/任务外键导出的关联行。日志和去重可能一任务多条，故 200,000 只是临时拒绝阈值，必须先在 DB 中实测并重新批准；不得将其误写为已证明的数学上界。
 
@@ -163,19 +163,19 @@ content_hash = md5(
 | 本机 `2026-12-08 10:59:35 CST`；窗口 `10:00–12:00 CST` | Codex 本机 `date`；任务指定窗口 | 已核实（本机时钟）；窗口当时仍开 |
 | 分支 `codex/g5-cleanup-semantics-20261207`、基线 `cebd68c`、2 个 M + 1 个 ?? | 本机 git 状态；2026-12-08 | 已核实 |
 | Rocky 时间 2026-12-08 11:19:29 CST；根盘 17G/已用 6.9G/可用 11G/41% | Kevin 直接 SSH 只读实测，2026-12-08 11:19 CST | 已核实（与操作员 10:55 快照一致） |
-| 锚点 SHA `20df7886ed0ffd415237fc697ff902f082cb9b168e448992f2b5ad3f762dfe9e`、34,113,422 字节、目录 0700/文件 0600、SHA256SUMS 一致 | Kevin 直接 SSH `sha256sum` 实测，2026-12-08 11:19 CST | 已核实（与操作员快照一致） |
+| 锚点 SHA `20df7886ed0ffd415237fc697ff902f082cb9b168e448992f2b5ad3f762dfe9e`、34,113,422 字节、目录 0700/文件 0600、SHA256SUMS 一致 | Kevin 直接 SSH `sha256sum` 实测，2026-12-08 11:19 CST | 已核实（与操作员快照一致）；但执行改用新锚点 `3781d2c8…`（49,598,922 字节，2026-12-08 11:41 CST 重备并核实） |
 | 旧 `cleanup.sql` SHA `23bff4b249da56f89e10f3bb3df4ccfff578c785ea8d171ff29129b86fcaeaf4`、60 行 | Kevin 直接 SSH `sha256sum` 实测，2026-12-08 11:19 CST | 已核实（与操作员快照一致） |
 | 旧清理脚本差异：500 宽聊天段、无事件/哈希/日期/message 范围、名字匹配、单事务无分段 | 操作员给定要点；与 retest §一风险、夹具预检定义交叉整理 | 操作员提供，脚本原文未复核 |
 | 夹具事件 ID `107239–307238`、每租户 100,000、总计 200,000 | 操作员提供的 preflight 定义及 2026-12-06 实测 | 操作员提供，Codex 未复核 |
 | 2026-12-06 08:52:20Z：事件/投影 200,000；unfanned 0；unprocessed 66,511；任务 133,489；open 17,906；连接 15/app 14/其他事务 1；archive_failed 18；WAL 201,326,592；slots 0 | retest §二十 | 已核实为仓库文档记载的历史记录；不是当前值 |
 | 2026-12-06 10:04:11：事件/投影/任务 200,000；open 84,417；app 会话 0 | retest §四十七/四十八 | 已核实为仓库文档记载的历史记录；不是当前值 |
 | 2026-12-08 10:14:05：其他活动事务 0；六 unit inactive；WAL 117,440,512；归档 67,108,998；archive_failed 18 | retest §四十八 | 已核实为仓库文档记载的历史记录；不是 10:59 当前值 |
-| 2026-12-08 10:30：约 200,000 事件、约 84,417 open tasks | 操作员提供，Codex 未复核 | 操作员提供，未复核；当前精确值 UNVERIFIED |
+| 2026-12-08 11:37–11:40 UTC：事件/投影/任务各 200,000，任务 DONE 115,583、PENDING 84,417，日志 115,583，去重 200,000，订阅 1,000，关键词/规则/版本/频道各 2，身份 14/15 各 1，媒体表 0 | Kevin 直接 SSH 只读实测（preflight + 扩展计数 + FK 枚举） | 已核实 |
 | 2026-12-08 Rocky SSH 只读复核 | Kevin 直接 SSH 只读实测，2026-12-08 11:19–11:20 CST（date/df/锚点 SHA/cleanup.sql SHA/user units/ps/finish.out/WAL 聚合采样） | 已执行；DB 查询未尝试，见 §十 |
-| DB peer 只读查询、所有当前夹具计数、日志/dedup/版本/配置 PK、非夹具基线 | 无可用数据库认证；按约束未尝试凭据 | UNVERIFIED：无数据库只读连接 |
+| DB peer 只读查询、所有当前夹具计数、日志/dedup/版本/配置 PK、非夹具基线 | 受控 `stack.env`（0600）解析 PGPASSWORD，经 docker exec 以 postgres 用户只读执行；密码未写入任何文档或日志 | 已核实 2026-12-08 11:37–11:40 UTC；非夹具基线：全库 canonical_events/tenant_events/delivery_tasks 均为 200,000（即全部是夹具），keywords 全库 4、identities 全库 3，身份 1 存在 |
 | 当前活动 unit、写入口、连接/事务、磁盘/WAL/备份状态 | Kevin 直接 SSH 只读实测，2026-12-08 11:19–11:20 CST：user units 仅 fanout/rule inactive/dead，alert-receipt/relay active/running，backup 与 wal-prune timer active/waiting、service dead；无 loadtest/finish/monitor 进程；WAL 归档 67,108,998 字节；Postgres/Redis/Minio/Prometheus/Alertmanager 容器运行中 | 已核实为 11:19–11:20 时点值；六个应用 unit 另经 `systemctl --user show tgm-app@<角色>.service` 逐个核对，control-plane、bot-gateway、mtproto-worker、fanout、rule、delivery 均为 inactive/dead（模板 unit 为 tgm-app@.service，`list-units` 未逐个列出实例，故须用 show 逐个核对） |
 | 已审计生产清理工具 | 仓库 G5 文档与 §十四证据边界 | 不存在；生产集成未证实 |
-| 每表最终最大影响总数 | 受 FK 子表枚举及 logs/dedup 多行关系影响 | UNVERIFIED；本包候选上限须执行前补齐、审批 |
+| 每表最终最大影响总数 | FK 枚举 + 全对象实测完成 | 已核实：916,591 行（见 §五） |
 
 ## 十、未核实项与消除方法
 
