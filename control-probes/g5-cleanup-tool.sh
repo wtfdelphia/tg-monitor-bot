@@ -43,8 +43,10 @@ jlog() { # jlog <event> <json-fields...>
 die() { jlog "aborted" "\"error\":\"$1\""; echo "ABORT: $1" >&2; exit 1; }
 
 # 只解析 PGPASSWORD，不输出 stack.env 内容。
-set -a; # shellcheck disable=SC1090
-. "$STACK_ENV"; set +a
+# 注意：不得用 source/. 直接执行 stack.env——PG_PASSWORD 值含 $ 序列，
+# bash 展开后会变空。改用 awk 按原文提取，不做 shell 求值。
+PGPASSWORD="$(awk -F= '/^PG_PASSWORD=/ {print substr($0, index($0,"=")+1)}' "$STACK_ENV")"
+export PGPASSWORD
 [ -n "${PGPASSWORD:-}" ] || die "stack.env 中无 PGPASSWORD"
 
 psql_ro() { # 只读查询：psql_ro <sql-file>（经 stdin 送入容器内 psql，宿主机路径）

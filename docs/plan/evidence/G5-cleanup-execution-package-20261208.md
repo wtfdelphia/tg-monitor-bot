@@ -4,7 +4,7 @@
 worktree：`/tmp/tgm-g5-retest-plan-20261206`  
 分支：`codex/g5-cleanup-semantics-20261207`  
 基线：`cebd68c`  
-状态：**草案—未批准—未执行**  
+状态：**已执行—2026-12-08 12:20:21–12:26:20 CST（run 20261208T122021Z-879756）**  
 维护窗口：2026-12-08 10:00–12:00 CST；文档编写时本机时间 10:59:35，窗口仍开。2026-12-08 11:19–11:20 CST 由 Kevin 直接 SSH 只读复核 Rocky（见 §九），当时窗口仍开。窗口仍开不代表清理获批；若实际执行时间已过 12:00，本包只能用于未来另行批准的窗口，不得假设窗口开放。
 
 > 本文件只整理待审批执行条件，不授权任何生产写入、服务操作或删除。此次工作只读仓库文件；未执行清理、未运行任何清理脚本、未停启服务/timer、未禁用夹具。Codex 首轮 Rocky SSH 自查因 `SSHPASS_ROCKY` 为空未发起；2026-12-08 11:18 fei 叫停 Codex，改由 Kevin 直接 SSH 只读复核 Rocky，复核结果见 §九（11:19–11:20 CST 实测）。数据库查询未尝试（无可用只读连接，见 §十）。
@@ -194,3 +194,14 @@ path: ok
 gates: not-run
 escalation: -
 ```
+
+## 十一、执行记录（2026-12-08，Kevin 直接执行）
+
+- 执行器：`control-probes/g5-cleanup-tool.sh`（bash+psql，SHA-256 `1b7a3054ffb1ab72da41ad19f49b4d84796fab496aa3c02ae82216884c07c0d5`），已先在隔离副本验证通过（新锚点还原，run `20261208T121536Z-433394`，916,591 行全部删除，身份 1 保留）。
+- 执行前状态：六个应用 unit 均为 inactive/dead（12:18 CST 复核），磁盘 9.7G 可用；预检（dry-run，12:20:15 CST）计数与 11:37–11:40 UTC 实测完全一致。
+- 执行：12:20:21–12:26:20 CST，185 批，每批独立事务（statement_timeout 60s、lock_timeout 2s）。各步实删与预期一致：delivery_logs 115,583、notify_dedup 200,000、delivery_tasks 200,000、tenant_events 200,000、canonical_events 200,000、rules 2、keywords 2、source_subscriptions 1,000、target_channels 2、identities 2，合计 916,591 行。执行日志：Rocky `~/.local/state/tgm-target-infra-20261130/g5-cleanup-20261208-anchor/g5-cleanup-run-20261208T122021Z-879756.jsonl`。
+- 执行器在隔离验证中修掉两个缺陷：`-q` 抑制 DELETE 计数标签（首批已提交但脚本误判失败而停，断点续跑正确接续）；去重分段误以任务表驱动导致提前结束（改按自身指纹分段）。生产执行未触发未知提交。
+- 独立归零复核（第二时点、第二连接）：2026-12-08 12:26:28 CST，preflight SQL 复测，fixture_events/projections/tasks/open/unfanned/unprocessed 全部为 0，app_sessions 0，其他活动事务 0。
+- `VACUUM (ANALYZE)` 已对全部受影响表执行；`pg_stat_user_tables` 显示各夹具表 live 0、dead 0，仅 `delivery_tasks` 残留 5 个死元组（count(*) 为 0，无活动事务持有快照，由 autovacuum 清理，不影响复测）。
+- WAL 目录由 117MB 增至 369MB（删除产生的 WAL），磁盘仍有 9.2G 可用；wal-prune timer 按计划运行。
+- 旧轮次至此归零。按 retest 提案，旧轮次记为 `fail`（见 T-0003 回填），G5 仍为 `not-ready`，直至修复版复测通过。
