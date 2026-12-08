@@ -98,7 +98,7 @@ content_hash = md5(
 | 合成身份 14/15 | 2 | 0 | 操作员提供身份定义；当前未复核，需单独批准 |
 | 接收身份 1 | **0，保留** | 不适用 | 禁止删除或修改 |
 
-2026-12-08 11:37–11:40 UTC 只读实测的已核实总影响为 **916,591 行**：规范事件 200,000、投影 200,000、投递任务 200,000、投递日志 115,583、去重记录 200,000、订阅 1,000、关键词 2、规则 2、规则版本 2、目标频道 2、夹具身份 2；媒体组/媒体中继/规则条件/规则替换均为 0。原候选上限算术和 1,401,410 行已被实测取代，不再作为上限。FK 枚举已完成（2026-12-08 11:40 UTC），删除顺序已按外键规则确定：先日志（RESTRICT 挡任务）、再去重（按指纹，因 SENT 行 `task_id IS NULL` 不随任务级联）、再任务、再投影（`tenant_events.canonical_event_id` 为 NO ACTION，且任务 `tenant_event_id` 为 SET NULL，故任务须先于投影删）、再事件、再规则（RESTRICT 挡关键词/订阅/频道）、再关键词、再订阅（级联到投影，但投影已删完）、再频道、最后身份 14/15（任务与频道 RESTRICT 挡身份）。任一对象实测数超表内值、出现未列 FK 子表或任何计数无法解释，立即停止，不执行该对象及依赖对象。
+2026-12-08 11:37–11:40 UTC 只读实测的已核实总影响为 **916,593 行**（2026-12-08 更正：原记 916,591，见 §十二）：规范事件 200,000、投影 200,000、投递任务 200,000、投递日志 115,583、去重记录 200,000、订阅 1,000、关键词 2、规则 2、规则版本 2、目标频道 2、夹具身份 2；媒体组/媒体中继/规则条件/规则替换均为 0。原候选上限算术和 1,401,410 行已被实测取代，不再作为上限。FK 枚举已完成（2026-12-08 11:40 UTC），删除顺序已按外键规则确定：先日志（RESTRICT 挡任务）、再去重（按指纹，因 SENT 行 `task_id IS NULL` 不随任务级联）、再任务、再投影（`tenant_events.canonical_event_id` 为 NO ACTION，且任务 `tenant_event_id` 为 SET NULL，故任务须先于投影删）、再事件、再规则（RESTRICT 挡关键词/订阅/频道）、再关键词、再订阅（级联到投影，但投影已删完）、再频道、最后身份 14/15（任务与频道 RESTRICT 挡身份）。任一对象实测数超表内值、出现未列 FK 子表或任何计数无法解释，立即停止，不执行该对象及依赖对象。
 
 上限依据是夹具输入规模 200,000 事件、每租户 500 订阅、每租户各一个关键词/规则/目标/合成发送身份，以及严格由事件/任务外键导出的关联行。日志和去重可能一任务多条，故 200,000 只是临时拒绝阈值，必须先在 DB 中实测并重新批准；不得将其误写为已证明的数学上界。
 
@@ -175,7 +175,7 @@ content_hash = md5(
 | DB peer 只读查询、所有当前夹具计数、日志/dedup/版本/配置 PK、非夹具基线 | 受控 `stack.env`（0600）解析 PGPASSWORD，经 docker exec 以 postgres 用户只读执行；密码未写入任何文档或日志 | 已核实 2026-12-08 11:37–11:40 UTC；非夹具基线：全库 canonical_events/tenant_events/delivery_tasks 均为 200,000（即全部是夹具），keywords 全库 4、identities 全库 3，身份 1 存在 |
 | 当前活动 unit、写入口、连接/事务、磁盘/WAL/备份状态 | Kevin 直接 SSH 只读实测，2026-12-08 11:19–11:20 CST：user units 仅 fanout/rule inactive/dead，alert-receipt/relay active/running，backup 与 wal-prune timer active/waiting、service dead；无 loadtest/finish/monitor 进程；WAL 归档 67,108,998 字节；Postgres/Redis/Minio/Prometheus/Alertmanager 容器运行中 | 已核实为 11:19–11:20 时点值；六个应用 unit 另经 `systemctl --user show tgm-app@<角色>.service` 逐个核对，control-plane、bot-gateway、mtproto-worker、fanout、rule、delivery 均为 inactive/dead（模板 unit 为 tgm-app@.service，`list-units` 未逐个列出实例，故须用 show 逐个核对） |
 | 已审计生产清理工具 | 仓库 G5 文档与 §十四证据边界 | 不存在；生产集成未证实 |
-| 每表最终最大影响总数 | FK 枚举 + 全对象实测完成 | 已核实：916,591 行（见 §五） |
+| 每表最终最大影响总数 | FK 枚举 + 全对象实测完成 | 已核实：916,593 行（见 §五；2026-12-08 更正，见 §十二） |
 
 ## 十、未核实项与消除方法
 
@@ -197,11 +197,31 @@ escalation: -
 
 ## 十一、执行记录（2026-12-08，Kevin 直接执行）
 
-- 执行器：`control-probes/g5-cleanup-tool.sh`（bash+psql，SHA-256 `1b7a3054ffb1ab72da41ad19f49b4d84796fab496aa3c02ae82216884c07c0d5`），已先在隔离副本验证通过（新锚点还原，run `20261208T121536Z-433394`，916,591 行全部删除，身份 1 保留）。
+- 执行器：`control-probes/g5-cleanup-tool.sh`（bash+psql，SHA-256 `1b7a3054ffb1ab72da41ad19f49b4d84796fab496aa3c02ae82216884c07c0d5`），已先在隔离副本验证通过（新锚点还原，run `20261208T121536Z-433394`，916,591 行工具记账全部删除（实际消失 916,593 行，见 §十二），身份 1 保留）。
 - 执行前状态：六个应用 unit 均为 inactive/dead（12:18 CST 复核），磁盘 9.7G 可用；预检（dry-run，12:20:15 CST）计数与 11:37–11:40 UTC 实测完全一致。
-- 执行：12:20:21–12:26:20 CST，185 批，每批独立事务（statement_timeout 60s、lock_timeout 2s）。各步实删与预期一致：delivery_logs 115,583、notify_dedup 200,000、delivery_tasks 200,000、tenant_events 200,000、canonical_events 200,000、rules 2、keywords 2、source_subscriptions 1,000、target_channels 2、identities 2，合计 916,591 行。执行日志：Rocky `~/.local/state/tgm-target-infra-20261130/g5-cleanup-20261208-anchor/g5-cleanup-run-20261208T122021Z-879756.jsonl`。
+- 执行：12:20:21–12:26:20 CST，185 批，每批独立事务（statement_timeout 60s、lock_timeout 2s）。各步实删与预期一致：delivery_logs 115,583、notify_dedup 200,000、delivery_tasks 200,000、tenant_events 200,000、canonical_events 200,000、rules 2、keywords 2、source_subscriptions 1,000、target_channels 2、identities 2，合计 916,591 行（工具记账；实际消失 916,593 行，见 §十二）。执行日志：Rocky `~/.local/state/tgm-target-infra-20261130/g5-cleanup-20261208-anchor/g5-cleanup-run-20261208T122021Z-879756.jsonl`。
 - 执行器在隔离验证中修掉两个缺陷：`-q` 抑制 DELETE 计数标签（首批已提交但脚本误判失败而停，断点续跑正确接续）；去重分段误以任务表驱动导致提前结束（改按自身指纹分段）。生产执行未触发未知提交。
 - 独立归零复核（第二时点、第二连接）：2026-12-08 12:26:28 CST，preflight SQL 复测，fixture_events/projections/tasks/open/unfanned/unprocessed 全部为 0，app_sessions 0，其他活动事务 0。
 - `VACUUM (ANALYZE)` 已对全部受影响表执行；`pg_stat_user_tables` 显示各夹具表 live 0、dead 0，仅 `delivery_tasks` 残留 5 个死元组（count(*) 为 0，无活动事务持有快照，由 autovacuum 清理，不影响复测）。
 - WAL 目录由 117MB 增至 369MB（删除产生的 WAL），磁盘仍有 9.2G 可用；wal-prune timer 按计划运行。
 - 旧轮次至此归零。按 retest 提案，旧轮次记为 `fail`（见 T-0003 回填），G5 仍为 `not-ready`，直至修复版复测通过。
+
+## 十二、2026-12-08 更正：清理总数 916,591 → 916,593
+
+2026-12-08 晚间全面复核发现：本包记录的清理总数 916,591 行是清理工具的
+记账口径（各表 DELETE 行数之和），不含级联删除。删 2 条规则（id 9、10）时，
+`rule_versions` 表的 2 行（规则 9、10 各版本 1）被外键
+`rule_versions_tenant_id_rule_id_fkey` 的 `ON DELETE CASCADE` 连带删除，
+PostgreSQL 的 DELETE 计数不统计级联到其他表的行。实际从库中消失
+**916,593 行**（916,591 + 2）。
+
+证据：清理前锚点 `g5-cleanup-20261208-anchor/tgm-cleanup-20261208.dump`
+经容器内 `pg_restore -t rule_versions --data-only -f -` 提取，确有 2 行
+（规则 9、10，各版本 1）；现库 `pg_constraint` 实测该外键为
+`ON DELETE CASCADE`；§五逐项清单本身已含“规则版本 2”，逐项相加即
+916,593，只有标题总数误记为 916,591。
+
+据此更正：§五标题总数、§九核验表、§十一副本验证与执行记录中的总数，
+以实际消失 916,593 行为准；副本验证与生产执行的 run 日志总数保持
+916,591（工具记账口径不变，不改写日志）。短测总数 16,010 行无需更正，
+它本来就是实际消失数（工具记账 16,008 + 级联 2 行，规则 11、12 各版本 1）。
