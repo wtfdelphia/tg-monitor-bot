@@ -1,6 +1,6 @@
 # G5 修复版复测：阶段 D 执行包（2026-12-08）
 
-状态：**草案—候选构建中—未批准执行**
+状态：**执行中—候选已部署—短测进行中**
 
 本包固定阶段 D（Rocky 候选部署、短测、正式长测）的执行前信息。阶段 C
 （构建签名候选）与阶段 D 部署不互相授权；注入开始前须由维护人
@@ -12,10 +12,10 @@ WTFGEDelphia 逐项确认 §七。
 |---|---|
 | 源码提交 | `cebd68c7b2ef12513cba1deed28a71c8c8980db6`（dev HEAD，PR #180，含 PR #179 修复 `2e4771b`） |
 | 对应 push CI | run `47771259017`，status completed，conclusion success（2026-12-08 核对） |
-| 候选构建工作流 | `binary-candidate.yml`，run `47987868920`，2026-12-08 12:36 CST 触发，构建中 |
-| 候选标签 | 待构建完成回填 |
-| 归档 SHA-256 | 待构建完成回填 |
-| 签名与 provenance | cosign/sigstore，随构建产物；部署前用 `scripts/verify-native-candidate.py` 核验 |
+| 候选构建工作流 | `binary-candidate.yml`，run `47987868920`，2026-12-08 12:36 CST 触发，12:45 CST 完成，conclusion success |
+| 候选标签 | `candidate-47987868920-a1-cebd68c7b2ef`（GitHub Pre-release） |
+| 归档 SHA-256 | `d5f951f8c54c932070846543dc180eaaac6a0ea3b4892672b2942109d1ac2358`（`verify-native-candidate.py` 核验通过） |
+| 签名与 provenance | cosign/sigstore，随构建产物；`scripts/verify-native-candidate.py` 已在开发机核验通过（候选来源验证通过，commit=cebd68c7b2ef12513cba1deed28a71c8c8980db6）；部署时安装器再次校验 |
 
 ## 二、旧轮次归零证据
 
@@ -74,7 +74,7 @@ WTFGEDelphia 逐项确认 §七。
 
 | # | 项 | 批准人 / 时间 |
 |---|---|---|
-| 1 | 候选标签、归档 SHA-256、签名与 provenance 已核验 | |
+| 1 | 候选标签、归档 SHA-256、签名与 provenance 已核验 | Kevin，2026-12-08 12:46 CST |
 | 2 | 部署前备份点已取并校验 | |
 | 3 | 部署范围与回滚制品（790d771eabde）已确认 | |
 | 4 | 六角色重启与实际进程二进制已核对 | |
@@ -82,3 +82,28 @@ WTFGEDelphia 逐项确认 §七。
 | 6 | 长测维护窗口（≥1 天，覆盖收尾）已批准 | |
 | 7 | 监控阈值与停止条件（§六）已确认 | |
 | 8 | 停止与回滚联系人：维护人 WTFGEDelphia | |
+
+## 八、部署与短测执行记录（2026-12-08）
+
+- 部署前备份点：`g5-retest-20261208-anchor/tgm-retest-20261208.dump`，
+  SHA-256 `c39ca4bafd0a288f11338ad3359c9980158689a71b76cd2fb5e7d251de629289`，
+  307,336 字节，`pg_restore -l` 637 项，12:54 CST 取。
+- 候选资产已传 Rocky `~/tgm-candidate.47987868920/`，SHA256SUMS 全过，
+  `verify-native-candidate.py` 在 Rocky 侧再次核验通过（同上 SHA-256）。
+- 隔离安装：`install-native.sh --user --candidate --accept-candidate`，
+  预检通过，安装至
+  `~/.local/opt/tgm/candidates/0.1.0-candidate.47987868920.1.cebd68c7b2ef/`，
+  未自动切换符号链接（候选模式设计如此）。
+- 切换：服务停着时原子切换 `~/.local/bin/tgm` 至新候选；二进制 SHA-256
+  `a1fa47f089d5890376014f2012187257519f62f19d31f7f439cb60799154afeb`，
+  与包内 `bin/tgm` 一致。旧候选
+  `0.1.0-candidate.47139630594.1.790d771eabde` 保留在原位，可回滚。
+- 六角色 13:11 CST 全部启动，ActiveState=active，SubState=running，
+  NRestarts=0；`/proc/<pid>/exe` 六个进程全部指向新候选二进制；
+  app_user 连接 15 个 idle。
+- 短测夹具重建（`reapply-fixture.sh`）：订阅 1,000（id 5001–6000），
+  规则 11/12，关键词 14/15，目标频道 14/15，夹具身份 16/17；
+  事件表空，`canonical_events_id_seq` 上次值为 307238。
+- 短测启动 13:12:31 CST：`loadtest.sh` TOTAL=3000，RATE 2.4/秒，
+  BATCH=5，桩身份 t1=16/t2=17；另起 `monitor-while-run.sh` 采样。
+  未起 `finish.sh`（其自动清理用旧 `cleanup.sql`，不得用于新轮次）。
