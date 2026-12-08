@@ -1,0 +1,33 @@
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:45Z","event":"preflight","dry_run":0,"counts":{"rules": 2, "keywords": 2, "unfanned": 0, "identity_1": 1, "unprocessed": 0, "notify_dedup": 3000, "delivery_logs": 3000, "tenant_events": 3000, "delivery_tasks": 3000, "target_channels": 2, "canonical_events": 3000, "identities_16_17": 2, "media_relay_jobs": 0, "media_group_members": 0, "source_subscriptions": 1000}}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:45Z","event":"batch","step":"delivery_logs","tenant":1,"deleted":1500,"cumulative":1500}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:45Z","event":"batch","step":"delivery_logs","tenant":2,"deleted":1500,"cumulative":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:45Z","event":"step_done","step":"delivery_logs","total":3000,"expected":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:45Z","event":"batch","step":"notify_dedup","tenant":1,"deleted":1500,"cumulative":1500}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:46Z","event":"batch","step":"notify_dedup","tenant":2,"deleted":1500,"cumulative":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:46Z","event":"step_done","step":"notify_dedup","total":3000,"expected":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:46Z","event":"batch","step":"delivery_tasks","tenant":1,"deleted":1500,"cumulative":1500}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:46Z","event":"batch","step":"delivery_tasks","tenant":2,"deleted":1500,"cumulative":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:46Z","event":"step_done","step":"delivery_tasks","total":3000,"expected":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:46Z","event":"batch","step":"tenant_events","tenant":1,"deleted":1500,"cumulative":1500}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"batch","step":"tenant_events","tenant":2,"deleted":1500,"cumulative":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"step_done","step":"tenant_events","total":3000,"expected":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"batch","step":"canonical_events","tenant":1,"deleted":1500,"cumulative":1500}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"batch","step":"canonical_events","tenant":2,"deleted":1500,"cumulative":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"step_done","step":"canonical_events","total":3000,"expected":3000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"batch","step":"rules","tenant":1,"deleted":1,"cumulative":1}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"batch","step":"rules","tenant":2,"deleted":1,"cumulative":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:47Z","event":"step_done","step":"rules","total":2,"expected":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"batch","step":"keywords","tenant":1,"deleted":1,"cumulative":1}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"batch","step":"keywords","tenant":2,"deleted":1,"cumulative":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"step_done","step":"keywords","total":2,"expected":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"batch","step":"source_subscriptions","tenant":1,"deleted":500,"cumulative":500}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"batch","step":"source_subscriptions","tenant":2,"deleted":500,"cumulative":1000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"step_done","step":"source_subscriptions","total":1000,"expected":1000}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:48Z","event":"batch","step":"target_channels","tenant":1,"deleted":1,"cumulative":1}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"batch","step":"target_channels","tenant":2,"deleted":1,"cumulative":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"step_done","step":"target_channels","total":2,"expected":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"batch","step":"identities","tenant":1,"deleted":1,"cumulative":1}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"batch","step":"identities","tenant":2,"deleted":1,"cumulative":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"step_done","step":"identities","total":2,"expected":2}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"postflight","counts":{"rules": 0, "keywords": 2, "identities": 1, "identity_1": 1, "notify_dedup": 0, "delivery_logs": 0, "tenant_events": 0, "delivery_tasks": 0, "target_channels": 0, "canonical_events": 0, "source_subscriptions": 0}}
+{"run_id":"20261208T133545Z-497442","ts":"2026-12-08T05:35:49Z","event":"done","dry_run":false,"log":"g5-cleanup-run-20261208T133545Z-497442.jsonl"}
