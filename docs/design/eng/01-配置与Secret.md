@@ -90,6 +90,9 @@ root/user 身份差异及启动步骤见 `../../../deploy/native/README.md` 的�
 | `TGM_DATA_BOT_SECRET_TOKEN` | bot-gateway | 数据 Bot Webhook 的 `secret_token`，只允许 `A-Za-z0-9_-`，长度 1–256 |
 | `TGM_DATA_BOT_IDENTITY_ID` | bot-gateway | 接收该 Webhook 的 `identities.id`，必须指向 `kind='bot'` 的身份 |
 | `TGM_BOT_GATEWAY_LISTEN_ADDR` | bot-gateway | 默认 `127.0.0.1:8081`，只监听反向代理内侧 |
+| `HTTP_PROXY` | control-plane / bot-gateway / delivery（可选） | 出站 HTTP 代理。control-plane 用 reqwest 调 Telegram HTTPS（OIDC token 换取 / JWKS / 控制 Bot Bot API）；bot-gateway 与 delivery 同为面向 Telegram 的角色，一并放行。未设置时直连。代理地址由部署时角色环境文件注入，本文不登记具体地址 |
+| `HTTPS_PROXY` | control-plane / bot-gateway / delivery（可选） | 出站 HTTPS 代理，语义与 `HTTP_PROXY` 同；未设置时直连。代理地址由部署时角色环境文件注入，本文不登记具体地址 |
+| `NO_PROXY` | control-plane / bot-gateway / delivery（可选） | 代理例外名单；命中者不走代理（如本地回环地址）。与上两行同批放行（PR #184） |
 
 > **`TGM_LISTEN_ADDR` 默认绑回环，不绑 `0.0.0.0`。**
 > 控制面自身**不做** TLS 终止与公网暴露，那是反向代理的职责
