@@ -465,7 +465,10 @@ pub async fn run_polling(
                 backoff = backoff.saturating_mul(2).min(Duration::from_secs(60));
             }
             Err(error) => {
-                tracing::error!(error = %error, "getUpdates 轮询请求失败");
+                // reqwest::Error 的 Display 会带上完整请求 URL，而 getUpdates
+                // 的 URL 里含 Bot Token（bot<token>/getUpdates）。去掉 URL
+                // 再记日志，否则 Token 会进 journal（2026-12-10 实测泄漏）。
+                tracing::error!(error = %error.without_url(), "getUpdates 轮询请求失败");
                 if sleep_or_shutdown(&mut shutdown, backoff).await {
                     return;
                 }
@@ -1079,6 +1082,31 @@ mod tests {
         assert_eq!(
             parse_callback_reference("rule:42:extra"),
             Err(CallbackReferenceError::InvalidShape)
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_request_error_log_must_not_contain_bot_token() {
+        // 2026-12-10 实测：reqwest::Error 的 Display 带完整 URL，getUpdates
+        // 的 URL 里含 Bot Token，直接记日志会把 Token 写进 journal。
+        // 轮询失败日志用 error.without_url()，这里锁住这个行为。
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("测试 HTTP 客户端构建失败")
+            .get("http://127.0.0.1:1/bot123456:FAKETOKEN/getUpdates")
+            .send()
+            .await
+            .expect_err("连接应被拒绝");
+        let raw = error.to_string();
+        assert!(
+            raw.contains("FAKETOKEN"),
+            "本测试依赖原始错误带 URL，若 reqwest 改了行为请重审：{raw}"
+        );
+        let redacted = error.without_url().to_string();
+        assert!(
+            !redacted.contains("FAKETOKEN"),
+            "脱敏后的错误仍含 Token：{redacted}"
         );
     }
 }
