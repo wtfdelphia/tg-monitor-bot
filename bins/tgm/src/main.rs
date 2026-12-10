@@ -485,7 +485,29 @@ async fn serve_bot_gateway(
             .bind(receiver_identity_id)
             .fetch_one(&pool)
             .await?;
-    tgm_app::bot_gateway::serve(
+    // getUpdates 轮询（spec/02 的 webhook 之外、种子期无公网 IP 时的务实偏离）：
+    // 只在 TGM_BOT_GATEWAY_POLLING=true 时启动，与 webhook 并行，幂等键去重。
+    // KEK 只在启用轮询时才构建（要读 identity_secrets 里的 Bot Token）。
+    let poll_config = tgm_app::bot_gateway::BotPollConfig::from_env();
+    let (poll_stop, poll_task) = if poll_config.enabled {
+        let profile = tgm_core::profile::Profile::parse(
+            &std::env::var("TGM_PROFILE")
+                .map_err(|_| anyhow::anyhow!("缺少 TGM_PROFILE —— 启动期校验本应先拦住"))?,
+        )?;
+        let kek = build_kek(profile).await?;
+        let (poll_stop, poll_shutdown) = watch::channel(false);
+        let task = tokio::spawn(tgm_app::bot_gateway::run_polling(
+            pool.clone(),
+            kek,
+            receiver_identity_id,
+            poll_config,
+            poll_shutdown,
+        ));
+        (Some(poll_stop), Some(task))
+    } else {
+        (None, None)
+    };
+    let served = tgm_app::bot_gateway::serve(
         pool,
         auth_pool,
         secret_token,
@@ -493,7 +515,14 @@ async fn serve_bot_gateway(
         listener,
         signal,
     )
-    .await?;
+    .await;
+    if let Some(stop) = poll_stop {
+        let _ = stop.send(true);
+    }
+    if let Some(task) = poll_task {
+        let _ = task.await;
+    }
+    served?;
     Ok(())
 }
 

@@ -5,7 +5,10 @@ use axum::{
     http::{Request, StatusCode},
 };
 use sqlx::PgPool;
-use tgm_app::bot_gateway::{BotGatewayState, authorize_callback, list_member_contexts, router};
+use tgm_app::bot_gateway::{
+    BotGatewayState, IngestOutcome, TelegramUpdate, authorize_callback, ingest_update,
+    last_ingested_update_id, list_member_contexts, router,
+};
 use tgm_core::auth::{AuthContext, AuthSource, TenantRole};
 use tgm_core::ids::IdentityId;
 use tower::ServiceExt;
@@ -112,6 +115,116 @@ async fn webhook_ingests_channel_post_and_deduplicates_update_id(admin: PgPool) 
     assert_eq!(row.2, -1007301);
     assert_eq!(row.3.as_deref(), Some("hello from channel"));
     assert_eq!(row.4, None);
+}
+
+#[sqlx::test(migrations = "../../migrations-test")]
+async fn polling_ingest_update_shares_webhook_dedup_and_offset(admin: PgPool) {
+    let (app_pool, admin) = support::pools(admin).await;
+    let tenant = support::seed_tenant(&admin, "bot-polling", 7401).await;
+    let receiver_identity_id = support::seed_identity(&admin, tenant).await;
+
+    // 尚未摄入任何更新时 offset 为空。
+    let before = last_ingested_update_id(&app_pool, receiver_identity_id)
+        .await
+        .expect("读取初始 offset 失败");
+    assert_eq!(before, None);
+
+    let created = r#"{
+        "update_id": 74001,
+        "channel_post": {
+            "message_id": 44,
+            "date": 1760000000,
+            "chat": {"id": -1007401},
+            "sender_chat": {"id": -1007401},
+            "text": "polling hello"
+        }
+    }"#;
+    let update: TelegramUpdate = serde_json::from_str(created).expect("构造频道帖子更新失败");
+    let outcome = ingest_update(&app_pool, receiver_identity_id, Some(tenant), update)
+        .await
+        .expect("摄入频道帖子失败");
+    assert_eq!(outcome, IngestOutcome::Ingested);
+
+    // 同一条更新再摄入一次命中幂等键，不写第二行。
+    let update: TelegramUpdate = serde_json::from_str(created).expect("构造重复更新失败");
+    let outcome = ingest_update(&app_pool, receiver_identity_id, Some(tenant), update)
+        .await
+        .expect("重复摄入失败");
+    assert_eq!(outcome, IngestOutcome::Duplicate);
+
+    // 编辑同一条消息：edit_version 递增。
+    let edited = r#"{
+        "update_id": 74002,
+        "edited_channel_post": {
+            "message_id": 44,
+            "date": 1760000001,
+            "chat": {"id": -1007401},
+            "sender_chat": {"id": -1007401},
+            "text": "polling hello（已编辑）"
+        }
+    }"#;
+    let update: TelegramUpdate = serde_json::from_str(edited).expect("构造编辑更新失败");
+    let outcome = ingest_update(&app_pool, receiver_identity_id, Some(tenant), update)
+        .await
+        .expect("摄入编辑失败");
+    assert_eq!(outcome, IngestOutcome::Ingested);
+    let edit_version: i32 = sqlx::query_scalar(
+        "SELECT edit_version FROM canonical_events
+          WHERE receiver_identity_id = $1 AND update_id = $2",
+    )
+    .bind(receiver_identity_id)
+    .bind(74002_i64)
+    .fetch_one(admin.raw())
+    .await
+    .expect("读取编辑版本失败");
+    assert_eq!(edit_version, 1);
+
+    // 非频道帖子直接跳过。
+    let other = r#"{
+        "update_id": 74003,
+        "my_chat_member": {
+            "chat": {"id": -1007401},
+            "from": {"id": 1},
+            "date": 1760000002,
+            "old_chat_member": {"status": "left"},
+            "new_chat_member": {"status": "administrator"}
+        }
+    }"#;
+    let update: TelegramUpdate = serde_json::from_str(other).expect("构造非频道更新失败");
+    let outcome = ingest_update(&app_pool, receiver_identity_id, Some(tenant), update)
+        .await
+        .expect("摄入非频道更新失败");
+    assert_eq!(outcome, IngestOutcome::Skipped);
+
+    // 消息时间无效时永久跳过，不写行。
+    let bad_date = r#"{
+        "update_id": 74004,
+        "channel_post": {
+            "message_id": 45,
+            "date": 99999999999999,
+            "chat": {"id": -1007401},
+            "sender_chat": {"id": -1007401},
+            "text": "bad date"
+        }
+    }"#;
+    let update: TelegramUpdate = serde_json::from_str(bad_date).expect("构造坏时间更新失败");
+    let outcome = ingest_update(&app_pool, receiver_identity_id, Some(tenant), update)
+        .await
+        .expect("摄入坏时间更新失败");
+    assert_eq!(outcome, IngestOutcome::InvalidDate);
+
+    // 只写了两行（创建 + 编辑），offset 取已摄入的最大 update_id。
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM canonical_events WHERE receiver_identity_id = $1")
+            .bind(receiver_identity_id)
+            .fetch_one(admin.raw())
+            .await
+            .expect("统计规范化事件失败");
+    assert_eq!(count, 2);
+    let after = last_ingested_update_id(&app_pool, receiver_identity_id)
+        .await
+        .expect("读取 offset 失败");
+    assert_eq!(after, Some(74002));
 }
 
 #[sqlx::test(migrations = "../../migrations-test")]
