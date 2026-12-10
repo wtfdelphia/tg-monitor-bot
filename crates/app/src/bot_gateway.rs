@@ -304,23 +304,18 @@ struct PollCredentials {
     token: Secret<String>,
 }
 
-/// 读出轮询要用的租户与 Bot Token。身份不存在、没有租户或没有凭据时返回 `None`
-///（调用方稍后重试，身份可能稍后才接入）；数据库/KEK 失败时返回 `Err`。
+/// 读出轮询要用的 Bot Token。租户由调用方从 `TGM_DATA_BOT_TENANT_ID` 传入
+/// （部署时配置），不在这里从 identities 表反查：identities 有 FORCE RLS，
+/// app_user 的 tenant_isolation 策略用一参 current_setting('app.tenant_id')，
+/// 裸池查询没设 app.tenant_id 会直接报错（PR #187 部署时实测）。
+/// 身份不存在、没有凭据或租户不匹配时返回 `None`（调用方稍后重试，身份可能
+/// 稍后才接入）；数据库/KEK 失败时返回 `Err`。
 async fn load_poll_credentials(
     pool: &PgPool,
     kek: &dyn Kek,
+    tenant: TenantId,
     identity: IdentityId,
 ) -> Result<Option<PollCredentials>, CredentialError> {
-    let tenant: Option<TenantId> = sqlx::query_scalar::<_, Option<TenantId>>(
-        "SELECT tenant_id FROM identities WHERE id = $1 AND kind = 'bot'",
-    )
-    .bind(identity.get())
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    let Some(tenant) = tenant else {
-        return Ok(None);
-    };
     let token = match load_bot_token(pool, kek, tenant, identity).await? {
         Some(Some(token)) => token,
         Some(None) => {
@@ -356,6 +351,7 @@ pub async fn run_polling(
     pool: PgPool,
     kek: Arc<dyn Kek>,
     receiver_identity_id: IdentityId,
+    receiver_tenant_id: TenantId,
     config: BotPollConfig,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -389,7 +385,9 @@ pub async fn run_polling(
             return;
         }
         if creds.is_none() {
-            match load_poll_credentials(&pool, &*kek, receiver_identity_id).await {
+            match load_poll_credentials(&pool, &*kek, receiver_tenant_id, receiver_identity_id)
+                .await
+            {
                 Ok(Some(loaded)) => {
                     creds = Some(loaded);
                     backoff = Duration::from_secs(1);
