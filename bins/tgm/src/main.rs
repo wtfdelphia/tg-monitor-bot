@@ -488,18 +488,37 @@ async fn serve_bot_gateway(
     // getUpdates 轮询（spec/02 的 webhook 之外、种子期无公网 IP 时的务实偏离）：
     // 只在 TGM_BOT_GATEWAY_POLLING=true 时启动，与 webhook 并行，幂等键去重。
     // KEK 只在启用轮询时才构建（要读 identity_secrets 里的 Bot Token）。
+    // 轮询的租户取自 TGM_DATA_BOT_TENANT_ID（部署时配置），不在代码里从
+    // identities 表反查：identities 有 FORCE RLS，app_user 的
+    // tenant_isolation 策略用一参 current_setting('app.tenant_id')，裸池
+    // 查询没设 app.tenant_id 会直接报错（PR #187 部署时实测）。
+    // tenants 表没有 RLS，这里用 SELECT id FROM tenants 解码并校验租户存在。
     let poll_config = tgm_app::bot_gateway::BotPollConfig::from_env();
     let (poll_stop, poll_task) = if poll_config.enabled {
         let profile = tgm_core::profile::Profile::parse(
             &std::env::var("TGM_PROFILE")
                 .map_err(|_| anyhow::anyhow!("缺少 TGM_PROFILE —— 启动期校验本应先拦住"))?,
         )?;
+        let receiver_tenant_id = std::env::var("TGM_DATA_BOT_TENANT_ID")
+            .map_err(|_| anyhow::anyhow!("缺少 TGM_DATA_BOT_TENANT_ID —— 轮询必须绑定租户"))?
+            .parse::<i64>()
+            .map_err(|_| anyhow::anyhow!("TGM_DATA_BOT_TENANT_ID 必须是正整数"))?;
+        if receiver_tenant_id <= 0 {
+            return Err(anyhow::anyhow!("TGM_DATA_BOT_TENANT_ID 必须是正整数"));
+        }
+        let receiver_tenant_id =
+            sqlx::query_scalar::<_, tgm_core::ids::TenantId>("SELECT id FROM tenants WHERE id=$1")
+                .bind(receiver_tenant_id)
+                .fetch_optional(&pool)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("TGM_DATA_BOT_TENANT_ID 指定的租户不存在"))?;
         let kek = build_kek(profile).await?;
         let (poll_stop, poll_shutdown) = watch::channel(false);
         let task = tokio::spawn(tgm_app::bot_gateway::run_polling(
             pool.clone(),
             kek,
             receiver_identity_id,
+            receiver_tenant_id,
             poll_config,
             poll_shutdown,
         ));
