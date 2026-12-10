@@ -248,6 +248,20 @@ pub fn allowed(role: Role) -> Vec<&'static str> {
             v.push("TGM_BOT_GATEWAY_LISTEN_ADDR");
             v.push("TGM_DATA_BOT_TENANT_ID");
             v.extend_from_slice(&["TGM_KMS_KEY_ARN", "TGM_LOCAL_KEK"]);
+            // getUpdates 轮询（PR #187）需要这两组可选变量：
+            // TGM_DB_URL_EXECUTION —— 轮询经 load_bot_token 从 identity_secrets
+            // 解密 Bot token，WorkerGuard 在 production 下要求直连；
+            // 不开轮询时不需要，见 check() 的 Missing 判定只对
+            // ControlPlane/MtprotoWorker/Delivery 要求它。
+            // TGM_BOT_GATEWAY_POLLING* —— 轮询开关、超时、Bot API 地址；
+            // 默认关闭，webhook 行为不变。可选项 —— 不进 COMMON/
+            // extra_required；不进 known_names()（与 HTTP_PROXY 等同例）。
+            v.push("TGM_DB_URL_EXECUTION");
+            v.extend_from_slice(&[
+                "TGM_BOT_GATEWAY_POLLING",
+                "TGM_BOT_GATEWAY_POLL_TIMEOUT_SECS",
+                "TGM_BOT_GATEWAY_POLL_BASE_URL",
+            ]);
         }
         Role::MtprotoWorker | Role::Delivery => {
             v.push("TGM_DB_URL_EXECUTION");
@@ -1484,6 +1498,55 @@ mod tests {
                     .contains(&ConfigProblem::Unexpected("TGM_METRICS_LISTEN_ADDR")),
                 "{role:?} 不得配置 metrics 监听"
             );
+        }
+    }
+
+    /// getUpdates 轮询（PR #187）：`TGM_DB_URL_EXECUTION` 与三个
+    /// `TGM_BOT_GATEWAY_POLLING*` 变量是 bot-gateway 的**可选**项 ——
+    /// 开轮询时才需要，不开轮询时不要求；给了其他角色就是多配。
+    /// 注意：轮询变量不在 known_names() 里（与 HTTP_PROXY 等同例），
+    /// 所以这里只能验证 bot-gateway 侧放行；`TGM_DB_URL_EXECUTION`
+    /// 在 known_names() 里，`Unexpected` 判定对它是有效的。
+    #[test]
+    fn bot_gateway_polling_vars_are_optional_and_bot_gateway_only() {
+        let base = minimal(Role::BotGateway);
+        assert!(check(Role::BotGateway, Some("development"), &base, None).is_empty());
+        let mut with_polling = base.clone();
+        with_polling.push("TGM_DB_URL_EXECUTION");
+        with_polling.push("TGM_BOT_GATEWAY_POLLING");
+        with_polling.push("TGM_BOT_GATEWAY_POLL_TIMEOUT_SECS");
+        with_polling.push("TGM_BOT_GATEWAY_POLL_BASE_URL");
+        assert!(
+            check(Role::BotGateway, Some("development"), &with_polling, None).is_empty(),
+            "bot-gateway 允许轮询变量与 TGM_DB_URL_EXECUTION"
+        );
+        // production 下不开轮询也不要求 TGM_DB_URL_EXECUTION：
+        // Missing 判定只对 ControlPlane/MtprotoWorker/Delivery 要求它。
+        assert!(
+            check(Role::BotGateway, Some("production"), &base, None).is_empty(),
+            "bot-gateway 在 production 下不配 TGM_DB_URL_EXECUTION 也不报错"
+        );
+        for role in [
+            Role::ControlPlane,
+            Role::MtprotoWorker,
+            Role::Fanout,
+            Role::Rule,
+            Role::Delivery,
+        ] {
+            let mut names = minimal(role);
+            names.push("TGM_DB_URL_EXECUTION");
+            if matches!(role, Role::Fanout | Role::Rule) {
+                assert!(
+                    check(role, Some("development"), &names, None)
+                        .contains(&ConfigProblem::Unexpected("TGM_DB_URL_EXECUTION")),
+                    "{role:?} 不得配置 TGM_DB_URL_EXECUTION"
+                );
+            } else {
+                assert!(
+                    check(role, Some("development"), &names, None).is_empty(),
+                    "{role:?} 本就允许 TGM_DB_URL_EXECUTION"
+                );
+            }
         }
     }
 
