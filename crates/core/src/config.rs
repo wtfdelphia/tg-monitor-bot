@@ -256,6 +256,16 @@ pub fn allowed(role: Role) -> Vec<&'static str> {
         Role::Fanout => v.push("TGM_S3_REGION"),
         Role::Rule => {}
     }
+    // 出站 HTTPS 代理（Rocky 经宿主机 HTTP 代理访问 Telegram 时用）。
+    // control-plane 用 reqwest 调 Telegram HTTPS（OIDC token 换取/JWKS/
+    // 控制 Bot Bot API），必须放行；bot-gateway、delivery 同为面向
+    // Telegram 的角色，一并放行，部署时可统一配置出站代理。
+    // mtproto-worker、fanout、rule 不调 Telegram HTTPS，不放行。
+    // 可选项 —— 不进 COMMON/extra_required；不进 known_names()
+    //（后者与 eng/01 §二 对齐，见 PR 说明）。
+    if matches!(role, Role::ControlPlane | Role::BotGateway | Role::Delivery) {
+        v.extend_from_slice(&["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]);
+    }
     if role.uses_kek() {
         v.extend_from_slice(&[
             "TGM_OPENBAO_ADDR",
@@ -1688,6 +1698,35 @@ mod tests {
             env.push("TGM_LOCAL_KEK");
             let p = check(role, Some("development"), &env, None);
             assert!(p.is_empty(), "{role:?} 带 TGM_LOCAL_KEK 不该报：{p:?}");
+        }
+    }
+
+    /// 出站 HTTPS 代理：只放行面向 Telegram 的三个角色，其余角色不放行。
+    /// 代理变量是可选项，不进 COMMON/extra_required；不进 known_names()。
+    #[test]
+    fn egress_proxy_is_allowed_only_for_telegram_facing_roles() {
+        const PROXY: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"];
+        for role in [Role::ControlPlane, Role::BotGateway, Role::Delivery] {
+            for name in PROXY {
+                assert!(
+                    super::allowed(role).contains(name),
+                    "{role:?} 应允许 {name}"
+                );
+            }
+            let mut env = minimal(role);
+            env.extend_from_slice(PROXY);
+            assert!(
+                check(role, Some("development"), &env, None).is_empty(),
+                "{role:?} 带代理变量不该报"
+            );
+        }
+        for role in [Role::MtprotoWorker, Role::Fanout, Role::Rule] {
+            for name in PROXY {
+                assert!(
+                    !super::allowed(role).contains(name),
+                    "{role:?} 不应允许 {name}"
+                );
+            }
         }
     }
 
