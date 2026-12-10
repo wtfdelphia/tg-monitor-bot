@@ -21,8 +21,8 @@ use tgm_db::credentials::{CredentialError, store_identity_secret_leased};
 use tgm_db::repo::{
     CanonicalAdapter, CanonicalEventInput, CanonicalEventType, LeaseGuard, LostAuthorization,
     acquire_lease, insert_canonical_event_leased, list_all_active_tenants,
-    list_mtproto_worker_candidates, mark_leased_identity_lost, release_lease, renew_lease,
-    set_leased_identity_status,
+    list_mtproto_worker_candidates, load_identity_proxy_url, mark_leased_identity_lost,
+    release_lease, renew_lease, set_leased_identity_status,
 };
 use tgm_tg::client::TelegramClientConfig;
 use tgm_tg::{IncomingMessage, TelegramClient, TelegramClientError};
@@ -207,8 +207,12 @@ async fn run_leased(
     let Some(session) = load_session(pool, kek, tenant, lease.identity_id).await? else {
         return Ok(IdentityExit::NoSession);
     };
-    let mut client =
-        TelegramClient::connect_with_session(TelegramClientConfig::new(api_id)?, session).await?;
+    let proxy_url = load_identity_proxy_url(pool, tenant, lease.identity_id).await?;
+    let mut client = TelegramClient::connect_with_session(
+        TelegramClientConfig::new(api_id)?.with_proxy_url(proxy_url),
+        session,
+    )
+    .await?;
     // 上线前先确认授权：失效的 auth key 也能建连，不校验就会把它置成 online。
     match client.check_authorized().await {
         Ok(()) => {}

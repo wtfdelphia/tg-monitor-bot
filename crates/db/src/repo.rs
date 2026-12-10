@@ -863,6 +863,28 @@ pub async fn load_tenant_identity(
     .await
 }
 
+/// 读一个租户身份的 MTProto 代理（`identities.proxy_url`）。
+/// 身份不存在或未设置代理时返回 `None`（调用方直连）。
+pub async fn load_identity_proxy_url(
+    pool: &PgPool,
+    tenant: TenantId,
+    identity: IdentityId,
+) -> Result<Option<String>, sqlx::Error> {
+    tenant_tx(pool, tenant, |conn| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT proxy_url FROM identities WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant.get())
+            .bind(identity.get())
+            .fetch_optional(conn)
+            .await
+        })
+    })
+    .await
+    .map(|row| row.flatten())
+}
+
 pub async fn load_web_session(
     pool: &PgPool,
     session_id: &[u8],

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use grammers_client::client::{UpdateStream, UpdatesConfiguration};
+use grammers_client::sender::ConnectionParams;
 use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::update::Update;
 use grammers_client::{Client, SenderPool, parsers, tl};
@@ -59,6 +60,8 @@ pub enum TelegramClientError {
 pub struct TelegramClientConfig {
     api_id: i32,
     catch_up: bool,
+    /// MTProto 代理。`None` = 直连；仅 `socks5://` 会传给 grammers。
+    proxy_url: Option<String>,
 }
 
 impl TelegramClientConfig {
@@ -70,12 +73,31 @@ impl TelegramClientConfig {
         Ok(Self {
             api_id,
             catch_up: true,
+            proxy_url: None,
         })
     }
 
     pub fn without_catch_up(mut self) -> Self {
         self.catch_up = false;
         self
+    }
+
+    /// 设置 MTProto 代理（身份 `proxy_url`）。`None` = 直连。
+    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url;
+        self
+    }
+}
+
+/// 建 grammers 连接参数。grammers 只支持 socks5 代理，其它 scheme 不传，
+/// 对应身份保持直连（与未设代理时行为一致）。
+fn connection_params(proxy_url: Option<&str>) -> ConnectionParams {
+    let proxy_url = proxy_url
+        .filter(|url| url.starts_with("socks5://"))
+        .map(str::to_owned);
+    ConnectionParams {
+        proxy_url,
+        ..Default::default()
     }
 }
 
@@ -111,7 +133,11 @@ impl TelegramClient {
             runner,
             updates,
             handle,
-        } = SenderPool::new(Arc::clone(&session), config.api_id);
+        } = SenderPool::with_configuration(
+            Arc::clone(&session),
+            config.api_id,
+            connection_params(config.proxy_url.as_deref()),
+        );
         let client = Client::new(handle.clone());
         let runner_task = tokio::spawn(async move {
             runner.run().await;
@@ -201,7 +227,11 @@ impl TelegramClient {
             runner,
             updates,
             handle,
-        } = SenderPool::new(Arc::clone(&session), config.api_id);
+        } = SenderPool::with_configuration(
+            Arc::clone(&session),
+            config.api_id,
+            connection_params(config.proxy_url.as_deref()),
+        );
         drop(updates);
         let client = Client::new(handle.clone());
         let runner_task = tokio::spawn(async move {
@@ -1158,6 +1188,30 @@ mod tests {
         let result = TelegramClientConfig::new(0);
 
         assert!(matches!(result, Err(TelegramClientError::InvalidApiId)));
+    }
+
+    #[test]
+    fn only_socks5_proxy_url_is_forwarded_to_grammers() {
+        assert_eq!(
+            super::connection_params(Some("socks5://127.0.0.1:1080"))
+                .proxy_url
+                .as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(
+            super::connection_params(Some("socks5://user:secret@proxy.example:1080"))
+                .proxy_url
+                .as_deref(),
+            Some("socks5://user:secret@proxy.example:1080")
+        );
+        for url in [
+            Some("http://127.0.0.1:8080"),
+            Some("https://127.0.0.1:8080"),
+            Some("socks5h://127.0.0.1:1080"),
+            None,
+        ] {
+            assert_eq!(super::connection_params(url).proxy_url, None);
+        }
     }
 
     #[test]

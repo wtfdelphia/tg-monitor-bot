@@ -28,7 +28,8 @@ use tgm_db::credentials::{
     BotCredentials, CredentialError, clear_bot_session, load_bot_credentials, store_bot_session,
 };
 use tgm_db::repo::{
-    list_all_active_tenants, list_delivery_sender_candidates, mark_bot_sender_unauthorized,
+    list_all_active_tenants, list_delivery_sender_candidates, load_identity_proxy_url,
+    mark_bot_sender_unauthorized,
 };
 use tgm_tg::client::TelegramClientConfig;
 use tgm_tg::{StoredSession, TelegramClient, TelegramClientError};
@@ -189,7 +190,8 @@ pub async fn run_sender(
         return Ok(SenderExit::TokenInvalid);
     };
     let expected_bot_id = bot_id_from_token(token.expose()).unwrap_or_default();
-    let client_config = TelegramClientConfig::new(app.api_id)?;
+    let proxy_url = load_identity_proxy_url(pool, tenant, identity).await?;
+    let client_config = TelegramClientConfig::new(app.api_id)?.with_proxy_url(proxy_url);
     let mut login_shutdown = shutdown.clone();
     let resumed = tokio::select! {
         resumed = resume_from_stored(
