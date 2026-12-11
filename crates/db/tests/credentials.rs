@@ -619,6 +619,7 @@ fn new_user(tg_user_id: i64, api_id: i32) -> NewMtprotoIdentity {
         tg_user_id,
         display_name: Some("Alice".to_owned()),
         api_id,
+        proxy_url: None,
         actor_user_id: 7001,
         source: "web".to_owned(),
     }
@@ -879,4 +880,60 @@ async fn custody_consent_latest_version_is_tenant_scoped(admin: PgPool) {
     .await
     .expect("读同意失败");
     assert_eq!(ip, "203.0.113.7");
+}
+
+/// 扫码代理随身份落库（PR #192 补完）：建身份时写 proxy_url，重授权时用新代理覆盖、
+/// 未给代理时保留原值；采集与投递靠 identities.proxy_url，不再需要扫完码手动补。
+#[sqlx::test(migrations = "../../migrations-test")]
+async fn mtproto_identity_proxy_url_is_persisted_on_create_and_reauthorize(admin: PgPool) {
+    let (app, admin) = support::pools(admin).await;
+    support::assert_role(&app, "app_user").await;
+    let tenant = seed_tenant(&admin, "mtproto-proxy", 6803).await;
+    let writer = EncryptOnlyKek::new();
+    let session = secret(b"grammers-session-snapshot");
+
+    let mut input = new_user(43, 31002);
+    input.proxy_url = Some("socks5://127.0.0.1:7897".to_owned());
+    let identity = create_mtproto_identity(&app, &writer, tenant, input, &session)
+        .await
+        .expect("建 MTProto 身份失败");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT proxy_url FROM identities WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(identity)
+            .fetch_one(admin.raw())
+            .await
+            .expect("读 proxy_url 失败");
+    assert_eq!(stored.as_deref(), Some("socks5://127.0.0.1:7897"));
+
+    // 重授权换代理：覆盖。
+    let mut input = new_user(43, 31002);
+    input.proxy_url = Some("socks5://127.0.0.1:7898".to_owned());
+    let status = reauthorize_mtproto_identity(&app, &writer, tenant, identity, input, &session)
+        .await
+        .expect("重授权失败");
+    assert_eq!(status, "offline");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT proxy_url FROM identities WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(identity)
+            .fetch_one(admin.raw())
+            .await
+            .expect("读 proxy_url 失败");
+    assert_eq!(stored.as_deref(), Some("socks5://127.0.0.1:7898"));
+
+    // 重授权未给代理：保留原值，不清空。
+    let input = new_user(43, 31002);
+    let status = reauthorize_mtproto_identity(&app, &writer, tenant, identity, input, &session)
+        .await
+        .expect("重授权失败");
+    assert_eq!(status, "offline");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT proxy_url FROM identities WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(identity)
+            .fetch_one(admin.raw())
+            .await
+            .expect("读 proxy_url 失败");
+    assert_eq!(stored.as_deref(), Some("socks5://127.0.0.1:7898"));
 }

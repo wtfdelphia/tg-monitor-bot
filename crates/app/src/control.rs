@@ -2264,6 +2264,8 @@ pub struct QrLoginEntry {
     execution: Option<tgm_db::lifecycle::WorkerGuard>,
     api_id: i32,
     identity_id: Option<tgm_core::ids::IdentityId>,
+    /// 本次扫码实际用的 MTProto 代理；完成时随新身份一并落库，采集与投递直接沿用。
+    proxy_url: Option<String>,
 }
 
 fn close_logins(entries: Vec<Arc<tokio::sync::Mutex<QrLoginEntry>>>) {
@@ -2428,6 +2430,7 @@ async fn start_qr_login(
                 execution: Some(_execution),
                 api_id: input.api_id,
                 identity_id,
+                proxy_url: None,
             },
         )
         .map_err(|rejected| match rejected {
@@ -2445,6 +2448,8 @@ async fn start_qr_login(
             .or_else(|| state.mtproto_proxy_url.clone()),
         None => state.mtproto_proxy_url.clone(),
     };
+    // 完成时随身份一并落库：采集与投递靠 identities.proxy_url，扫完码不用再手动补。
+    entry.lock().await.proxy_url = proxy_url.clone();
     match tgm_tg::qr_login::QrLoginDriver::start_with_proxy(
         input.api_id,
         &api_hash,
@@ -2527,6 +2532,7 @@ async fn persist_qr_login(
         tg_user_id: authorized.tg_user_id,
         display_name: authorized.display_name.clone(),
         api_id: entry.api_id,
+        proxy_url: entry.proxy_url.clone(),
         actor_user_id: auth.actor_user_id(),
         source: auth.source().as_str().to_owned(),
     };
