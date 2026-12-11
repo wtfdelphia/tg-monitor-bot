@@ -91,7 +91,7 @@ impl TelegramClientConfig {
 
 /// 建 grammers 连接参数。grammers 只支持 socks5 代理，其它 scheme 不传，
 /// 对应身份保持直连（与未设代理时行为一致）。
-fn connection_params(proxy_url: Option<&str>) -> ConnectionParams {
+pub(crate) fn connection_params(proxy_url: Option<&str>) -> ConnectionParams {
     let proxy_url = proxy_url
         .filter(|url| url.starts_with("socks5://"))
         .map(str::to_owned);

@@ -19,6 +19,7 @@ use grammers_session::types::{PeerAuth, PeerInfo};
 use tgm_core::secret::Secret;
 use thiserror::Error;
 
+use crate::client::connection_params;
 use crate::qr::{QrLoginError, QrLoginEvent, QrLoginState, QrToken};
 use crate::session::{StoredSession, StoredSessionError};
 
@@ -162,7 +163,19 @@ pub fn login_link(token: &[u8]) -> Secret<String> {
 
 impl QrLoginDriver {
     /// 建一条新连接（空 session）。不发起任何请求，第一次 [`Self::poll`] 才导出 token。
+    /// 不配代理时直连；无直连出口的部署必须经 [`Self::start_with_proxy`] 传 socks5 代理，
+    /// 否则首个 `exportLoginToken` 会一直挂起、二维码永远出不来。
     pub fn start(api_id: i32, api_hash: &Secret<String>) -> Result<Self, QrLoginDriverError> {
+        Self::start_with_proxy(api_id, api_hash, None)
+    }
+
+    /// 同 [`Self::start`]，另配 MTProto 代理。仅 `socks5://` 会传给 grammers，
+    /// 其它 scheme 与 `None` 效果相同（直连），与 [`crate::client::TelegramClientConfig`] 一致。
+    pub fn start_with_proxy(
+        api_id: i32,
+        api_hash: &Secret<String>,
+        proxy_url: Option<&str>,
+    ) -> Result<Self, QrLoginDriverError> {
         if api_id <= 0 {
             return Err(QrLoginDriverError::InvalidApiId);
         }
@@ -171,7 +184,11 @@ impl QrLoginDriver {
             runner,
             updates,
             handle,
-        } = SenderPool::new(Arc::clone(&session), api_id);
+        } = SenderPool::with_configuration(
+            Arc::clone(&session),
+            api_id,
+            connection_params(proxy_url),
+        );
         drop(updates);
         let client = Client::new(handle.clone());
         let runner = tokio::spawn(async move { runner.run().await });
@@ -411,5 +428,26 @@ mod tests {
         let text = format!("{poll:?}");
         assert!(!text.contains("tg://"), "{text}");
         assert!(text.contains("generation: 3"), "{text}");
+    }
+
+    /// start_with_proxy 只建池、不发起请求：socks5 与直连都应能构造；
+    /// 非 socks5 scheme 按 connection_params 的约定被忽略，等同直连。
+    /// 用 close() 回收后台 runner，避免测试进程残留连接任务。
+    #[tokio::test]
+    async fn start_with_proxy_builds_pool_with_or_without_socks5() {
+        let api_hash = Secret::new("test-api-hash".to_owned());
+        for proxy in [
+            Some("socks5://127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897"),
+            None,
+        ] {
+            let driver = QrLoginDriver::start_with_proxy(12345, &api_hash, proxy);
+            assert!(driver.is_ok(), "构造驱动不应失败（proxy={proxy:?}）");
+            if let Ok(driver) = driver {
+                let closed =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), driver.close()).await;
+                assert!(closed.is_ok(), "close 不应超时（proxy={proxy:?}）");
+            }
+        }
     }
 }
