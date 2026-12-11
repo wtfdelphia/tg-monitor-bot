@@ -414,6 +414,22 @@ async fn serve_control_plane(
         tgm_app::tenant_notify::TenantNotifyConfig::default(),
         notify_shutdown,
     ));
+    // QR 登录（MTProto）默认代理。可选 —— 不设置则直连（本地开发）；
+    // Rocky 这类无直连出口的部署必须设置 socks5:// 代理，否则扫码建连会挂起、
+    // 二维码永远出不来。仅 socks5:// 有效，其它 scheme 在启动期即拒绝（fail-loud）。
+    let mtproto_proxy_url = std::env::var("TGM_MTPROTO_PROXY_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            if value.starts_with("socks5://") {
+                Ok(value)
+            } else {
+                Err(anyhow::anyhow!(
+                    "TGM_MTPROTO_PROXY_URL 必须使用 socks5:// scheme，收到 {value:?}"
+                ))
+            }
+        })
+        .transpose()?;
     let served = tgm_app::control::serve_with_auth_and_bot_and_oidc(
         pool,
         auth_pool,
@@ -437,6 +453,7 @@ async fn serve_control_plane(
             kek: build_kek(profile).await?,
             bot_api_base_url: tgm_app::bot_console::TELEGRAM_BOT_API_DEFAULT_BASE_URL.to_owned(),
         },
+        mtproto_proxy_url,
         listener,
         signal,
     )

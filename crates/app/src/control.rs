@@ -49,6 +49,9 @@ pub struct ControlPlaneState {
     oidc_states: Arc<OidcLoginStateStore>,
     credential_intake: Option<CredentialIntake>,
     qr_logins: Arc<QrLoginStore<QrLoginEntry>>,
+    /// QR 登录（MTProto）默认代理。`None` = 直连；仅 `socks5://` 会传给 grammers。
+    /// 新身份扫码时用它；重登已有身份时优先用该身份的 `proxy_url`。
+    mtproto_proxy_url: Option<String>,
 }
 
 /// 凭据录入所需的 KEK 与 Bot API 地址（ADR-0032）。
@@ -83,6 +86,7 @@ impl ControlPlaneState {
             oidc_states: Arc::new(OidcLoginStateStore::default()),
             credential_intake: None,
             qr_logins: Arc::new(QrLoginStore::default()),
+            mtproto_proxy_url: None,
         }
     }
 
@@ -95,6 +99,7 @@ impl ControlPlaneState {
             oidc_states: Arc::new(OidcLoginStateStore::default()),
             credential_intake: None,
             qr_logins: Arc::new(QrLoginStore::default()),
+            mtproto_proxy_url: None,
         }
     }
 
@@ -111,6 +116,7 @@ impl ControlPlaneState {
             oidc_states: Arc::new(OidcLoginStateStore::default()),
             credential_intake: None,
             qr_logins: Arc::new(QrLoginStore::default()),
+            mtproto_proxy_url: None,
         }
     }
 
@@ -128,6 +134,7 @@ impl ControlPlaneState {
             oidc_states: Arc::new(OidcLoginStateStore::default()),
             credential_intake: None,
             qr_logins: Arc::new(QrLoginStore::default()),
+            mtproto_proxy_url: None,
         }
     }
 
@@ -144,12 +151,20 @@ impl ControlPlaneState {
             oidc_states: Arc::new(OidcLoginStateStore::default()),
             credential_intake: None,
             qr_logins: Arc::new(QrLoginStore::default()),
+            mtproto_proxy_url: None,
         }
     }
 
     /// 启用 `POST /api/v1/identities/bot`。未调用时该端点 fail closed（500）。
     pub fn with_credential_intake(mut self, intake: CredentialIntake) -> Self {
         self.credential_intake = Some(intake);
+        self
+    }
+
+    /// 设置 QR 登录默认 MTProto 代理（部署配置 `TGM_MTPROTO_PROXY_URL`）。
+    /// `None` = 直连；仅 `socks5://` 会传给 grammers。
+    pub fn with_mtproto_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.mtproto_proxy_url = proxy_url;
         self
     }
 
@@ -2249,6 +2264,8 @@ pub struct QrLoginEntry {
     execution: Option<tgm_db::lifecycle::WorkerGuard>,
     api_id: i32,
     identity_id: Option<tgm_core::ids::IdentityId>,
+    /// 本次扫码实际用的 MTProto 代理；完成时随新身份一并落库，采集与投递直接沿用。
+    proxy_url: Option<String>,
 }
 
 fn close_logins(entries: Vec<Arc<tokio::sync::Mutex<QrLoginEntry>>>) {
@@ -2413,6 +2430,7 @@ async fn start_qr_login(
                 execution: Some(_execution),
                 api_id: input.api_id,
                 identity_id,
+                proxy_url: None,
             },
         )
         .map_err(|rejected| match rejected {
@@ -2420,7 +2438,23 @@ async fn start_qr_login(
                 AppError::RateLimited
             }
         })?;
-    match tgm_tg::qr_login::QrLoginDriver::start(input.api_id, &api_hash) {
+    // QR 登录走 MTProto：无直连出口的部署必须经 SOCKS5 代理，否则首个
+    // exportLoginToken 会一直挂起、二维码永远出不来（kevin-pro 实测）。
+    // 重登已有身份时用该身份的 proxy_url，否则用部署默认。
+    let proxy_url = match identity_id {
+        Some(id) => tgm_db::repo::load_identity_proxy_url(&state.pool, tenant, id)
+            .await
+            .map_err(AppError::from)?
+            .or_else(|| state.mtproto_proxy_url.clone()),
+        None => state.mtproto_proxy_url.clone(),
+    };
+    // 完成时随身份一并落库：采集与投递靠 identities.proxy_url，扫完码不用再手动补。
+    entry.lock().await.proxy_url = proxy_url.clone();
+    match tgm_tg::qr_login::QrLoginDriver::start_with_proxy(
+        input.api_id,
+        &api_hash,
+        proxy_url.as_deref(),
+    ) {
         Ok(driver) => entry.lock().await.driver = Some(driver),
         Err(_) => {
             state.qr_logins.remove(&login_id);
@@ -2498,6 +2532,7 @@ async fn persist_qr_login(
         tg_user_id: authorized.tg_user_id,
         display_name: authorized.display_name.clone(),
         api_id: entry.api_id,
+        proxy_url: entry.proxy_url.clone(),
         actor_user_id: auth.actor_user_id(),
         source: auth.source().as_str().to_owned(),
     };
@@ -5489,6 +5524,7 @@ pub async fn serve_with_auth_and_bot_and_oidc(
     bot_console_config: BotConsoleConfig,
     oidc_config: OidcConfig,
     credential_intake: CredentialIntake,
+    mtproto_proxy_url: Option<String>,
     listener: TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), std::io::Error> {
@@ -5498,7 +5534,8 @@ pub async fn serve_with_auth_and_bot_and_oidc(
         bot_console_config,
         oidc_config,
     )
-    .with_credential_intake(credential_intake);
+    .with_credential_intake(credential_intake)
+    .with_mtproto_proxy_url(mtproto_proxy_url);
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let monitor_state = state.clone();
     let monitor = tokio::spawn(async move {

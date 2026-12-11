@@ -242,6 +242,9 @@ pub fn allowed(role: Role) -> Vec<&'static str> {
             // 形态 A 单实例下它是唯一的平台面进程，指标不随业务角色重复暴露。
             v.push("TGM_METRICS_LISTEN_ADDR");
             v.push("TGM_DB_URL_EXECUTION");
+            // QR 登录（MTProto）默认代理：无直连出口的部署上扫码须经 SOCKS5。
+            // 可选项 —— 不进 COMMON/extra_required；不进 known_names()（与 HTTP_PROXY 等同例）。
+            v.push("TGM_MTPROTO_PROXY_URL");
             v.extend_from_slice(&["TGM_KMS_KEY_ARN", "TGM_LOCAL_KEK"]);
         }
         Role::BotGateway => {
@@ -1790,6 +1793,34 @@ mod tests {
                     "{role:?} 不应允许 {name}"
                 );
             }
+        }
+    }
+
+    /// QR 登录默认 MTProto 代理：只放行 control-plane（扫码跑在控制面）。
+    /// 可选项，不进 COMMON/extra_required；不进 known_names()。
+    #[test]
+    fn mtproto_proxy_is_allowed_only_for_control_plane() {
+        assert!(
+            super::allowed(Role::ControlPlane).contains(&"TGM_MTPROTO_PROXY_URL"),
+            "control-plane 应允许 TGM_MTPROTO_PROXY_URL"
+        );
+        let mut env = minimal(Role::ControlPlane);
+        env.push("TGM_MTPROTO_PROXY_URL");
+        assert!(
+            check(Role::ControlPlane, Some("development"), &env, None).is_empty(),
+            "control-plane 带 TGM_MTPROTO_PROXY_URL 不该报"
+        );
+        for role in [
+            Role::BotGateway,
+            Role::Delivery,
+            Role::MtprotoWorker,
+            Role::Fanout,
+            Role::Rule,
+        ] {
+            assert!(
+                !super::allowed(role).contains(&"TGM_MTPROTO_PROXY_URL"),
+                "{role:?} 不应允许 TGM_MTPROTO_PROXY_URL"
+            );
         }
     }
 

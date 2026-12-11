@@ -505,6 +505,9 @@ pub struct NewMtprotoIdentity {
     pub display_name: Option<String>,
     /// 租户自带（ADR-0013）。`api_hash` 不落库：control-plane 解不开密文，worker 不需要它。
     pub api_id: i32,
+    /// 本次扫码实际用的 MTProto 代理。建身份时一并落库，采集与投递直接沿用；
+    /// `None` = 本次扫码未用代理，身份保持无代理（直连）。
+    pub proxy_url: Option<String>,
     pub actor_user_id: i64,
     pub source: String,
 }
@@ -554,15 +557,16 @@ pub async fn create_mtproto_identity(
                 return Ok(None);
             }
             let id = sqlx::query_scalar::<_, IdentityId>(
-                "INSERT INTO identities (id, kind, tenant_id, tg_user_id, display_name, status)
+                "INSERT INTO identities (id, kind, tenant_id, tg_user_id, display_name, status, proxy_url)
                  OVERRIDING SYSTEM VALUE
-                 VALUES ($2, 'mtproto', $1, $3, $4, 'offline')
+                 VALUES ($2, 'mtproto', $1, $3, $4, 'offline', $5)
                  RETURNING id",
             )
             .bind(tenant.get())
             .bind(identity_id)
             .bind(input.tg_user_id)
             .bind(input.display_name.as_deref())
+            .bind(input.proxy_url.as_deref())
             .fetch_one(&mut *conn)
             .await?;
             write_mtproto_secret(&mut *conn, tenant, identity_id, credential, input.api_id).await?;
@@ -657,13 +661,15 @@ pub async fn reauthorize_mtproto_identity(
             let after = if status == "banned" { "banned" } else { "offline" };
             sqlx::query(
                 "UPDATE identities
-                    SET tg_user_id = $3, status = $4, updated_at = clock_timestamp()
+                    SET tg_user_id = $3, status = $4, updated_at = clock_timestamp(),
+                        proxy_url = COALESCE($5, proxy_url)
                   WHERE tenant_id = $1 AND id = $2",
             )
             .bind(tenant.get())
             .bind(identity.get())
             .bind(tg_user_id)
             .bind(after)
+            .bind(input.proxy_url.as_deref())
             .execute(&mut *conn)
             .await?;
             write_mtproto_secret(&mut *conn, tenant, identity.get(), credential, input.api_id)
