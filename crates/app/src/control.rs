@@ -1078,9 +1078,10 @@ async fn oidc_callback(
         URL_SAFE_NO_PAD.encode(issue.csrf_token)
     );
     let mut response = StatusCode::FOUND.into_response();
-    response
-        .headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    response.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_static("/console/identities"),
+    );
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_static(OIDC_STATE_CLEAR_COOKIE),

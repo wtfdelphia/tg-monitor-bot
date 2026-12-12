@@ -2,13 +2,18 @@
 //!
 //! 页面不从 URL 或请求体读取 tenant_id，数据由同源 API 根据会话上下文返回。
 
-use axum::{Router, response::Html, routing::get};
+use axum::{
+    Extension, Router,
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::get,
+};
+use tgm_core::auth::AuthContext;
 
 use crate::control::Authenticated;
 
 pub fn route() -> Router<crate::control::ControlPlaneState> {
     Router::new()
-        .route("/", get(login_page))
+        .route("/", get(root_page))
         .route("/login", get(login_page))
         .route("/console/identities", get(identities_page))
         .route("/console/rules", get(rules_page))
@@ -20,6 +25,20 @@ pub fn route() -> Router<crate::control::ControlPlaneState> {
 
 async fn login_page() -> Html<&'static str> {
     Html(LOGIN_PAGE)
+}
+
+/// 根路径：已登录直接进控制台，未登录显示登录页。
+/// `/login` 始终显示登录页，保留切换租户账号的入口。
+async fn root_page(auth: Option<Extension<AuthContext>>) -> Response {
+    root_response(auth.is_some())
+}
+
+fn root_response(authenticated: bool) -> Response {
+    if authenticated {
+        Redirect::to("/console/identities").into_response()
+    } else {
+        Html(LOGIN_PAGE).into_response()
+    }
 }
 
 async fn identities_page(Authenticated(_): Authenticated) -> Html<&'static str> {
@@ -675,7 +694,29 @@ mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    use super::{CONSOLE_PAGE, LOGIN_PAGE};
+    use axum::http::{StatusCode, header};
+
+    use super::{CONSOLE_PAGE, LOGIN_PAGE, root_response};
+
+    #[test]
+    fn root_redirects_authenticated_users_to_console() {
+        let response = root_response(true);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/console/identities")
+        );
+    }
+
+    #[test]
+    fn root_shows_login_page_when_unauthenticated() {
+        let response = root_response(false);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::LOCATION).is_none());
+    }
 
     #[test]
     fn session_controls_execute_cookie_and_csrf_flows() -> Result<(), Box<dyn std::error::Error>> {

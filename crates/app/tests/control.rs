@@ -1236,7 +1236,7 @@ async fn oidc_callback_issues_session_for_verified_id_not_subject_member(admin: 
                 .headers()
                 .get("location")
                 .and_then(|value| value.to_str().ok()),
-            Some("/")
+            Some("/console/identities")
         );
         let cookies: Vec<String> = callback
             .headers()
