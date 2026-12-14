@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use sqlx::PgPool;
 use sqlx::types::chrono::{TimeZone, Utc};
 use tgm_app::delivery::{
-    DeliveryPayload, DeliveryRunOutcome, DeliverySendError, DeliveryTransport, run_delivery_once,
+    DeliveryPath, DeliveryPayload, DeliveryRunOutcome, DeliverySendError, DeliveryTransport,
+    ReferenceTransport, run_delivery_once, run_reference_once,
 };
 use tgm_app::media_relay::{MediaOpener, MediaSource, MediaStore, RelayOutcome, run_relay_once};
 use tgm_app::pipeline::process_tenant_event;
@@ -274,6 +275,27 @@ impl DeliveryTransport for RecordingTransport {
     }
 }
 
+#[derive(Default)]
+struct RecordingReferenceTransport {
+    seen: Mutex<Vec<DeliveryPayload>>,
+    error_code: Option<&'static str>,
+}
+
+#[async_trait::async_trait]
+impl ReferenceTransport for RecordingReferenceTransport {
+    async fn send_reference(&self, payload: &DeliveryPayload) -> Result<i64, DeliverySendError> {
+        self.seen.lock().expect("记录锁").push(payload.clone());
+        match self.error_code {
+            Some(code) => Err(DeliverySendError {
+                code: code.to_owned(),
+                message: None,
+                flood_wait_seconds: None,
+            }),
+            None => Ok(777),
+        }
+    }
+}
+
 async fn object_bytes(store: &MediaStore, key: &str) -> Vec<u8> {
     let (mut reader, size) = store.get_stream(key).await.expect("读对象失败");
     let mut bytes = Vec::with_capacity(size);
@@ -427,7 +449,8 @@ async fn free_media_without_caption_uses_placeholder(admin: PgPool) {
     );
 }
 
-/// 超过 50 MB：入队即 DEAD MEDIA_TOO_LARGE，不建 job。
+/// ADR-0041：超过 50 MiB 且引用条件不满足（无 custody-v1）时不静默 DEAD，
+/// 入队为 Bot 降级通知，原因码 REFERENCE_UNAVAILABLE，不建中转 job。
 #[sqlx::test(migrations = "../../migrations-test")]
 async fn oversized_media_is_dead_at_enqueue(admin: PgPool) {
     let world = world(admin).await;
@@ -436,8 +459,143 @@ async fn oversized_media_is_dead_at_enqueue(admin: PgPool) {
     let task = route(&world, &pro, canonical).await;
     assert_eq!(job_count(&world).await, 0);
     let (status, _, code) = task_state(&world, &pro, task).await;
+    assert_eq!(status, "PENDING");
+    assert_eq!(code.as_deref(), Some("REFERENCE_UNAVAILABLE"));
+    let payload = tgm_db::repo::load_delivery_task_payload(&world.app, pro.tenant, task)
+        .await
+        .expect("读载荷失败")
+        .expect("载荷不存在");
+    let payload = tgm_app::delivery::build_delivery_payload(&payload).expect("构造载荷失败");
+    assert_eq!(payload.path, DeliveryPath::Degraded);
+    assert!(payload.text_only);
+    assert_eq!(payload.sender_identity_id, pro.sender);
+    assert!(payload.message.text.contains("REFERENCE_UNAVAILABLE"));
+    assert!(payload.message.text.contains("https://t.me/relay_src/12"));
+    assert!(!tgm_app::delivery::needs_media_relay(&payload));
+}
+
+/// ADR-0041：接收身份为本租户 MTProto 且已确认 custody-v1 时，超限媒体走
+/// 同身份引用复制；引用失败（受保护）转 Bot 降级替代任务，原因码保留。
+#[sqlx::test(migrations = "../../migrations-test")]
+async fn oversized_media_reference_copy_and_degraded_replacement(admin: PgPool) {
+    let world = world(admin).await;
+    let pro = tenant(&world, "pro-ref", "pro", "COPY").await;
+    // 采集身份归本租户所有（生产形态），并确认 custody-v1。
+    let receiver: IdentityId = sqlx::query_scalar(
+        "INSERT INTO identities (kind, tenant_id, status) VALUES ('mtproto', $1, 'online') RETURNING id",
+    )
+    .bind(pro.tenant)
+    .fetch_one(world.admin.raw())
+    .await
+    .expect("创建本租户采集身份失败");
+    sqlx::query("UPDATE source_subscriptions SET receiver_identity_id = $1 WHERE tenant_id = $2")
+        .bind(receiver)
+        .bind(pro.tenant)
+        .execute(world.admin.raw())
+        .await
+        .expect("更新来源接收身份失败");
+    sqlx::query("INSERT INTO tenant_members (tenant_id, user_id) VALUES ($1, 7100)")
+        .bind(pro.tenant)
+        .execute(world.admin.raw())
+        .await
+        .expect("写租户成员失败");
+    sqlx::query(
+        "INSERT INTO tenant_consents (tenant_id, consent_type, text_version, user_id)
+         VALUES ($1, 'credential_custody', 'custody-v1', 7100)",
+    )
+    .bind(pro.tenant)
+    .execute(world.admin.raw())
+    .await
+    .expect("写 custody-v1 失败");
+
+    let canonical = media_event(&world, 13, "urgent big", Some(50 * 1024 * 1024 + 1)).await;
+    sqlx::query("UPDATE canonical_events SET receiver_identity_id = $1 WHERE id = $2")
+        .bind(receiver)
+        .bind(canonical)
+        .execute(world.admin.raw())
+        .await
+        .expect("更新事件接收身份失败");
+    let task = route(&world, &pro, canonical).await;
+    assert_eq!(job_count(&world).await, 0, "引用复制不建中转 job");
+    let payload = tgm_db::repo::load_delivery_task_payload(&world.app, pro.tenant, task)
+        .await
+        .expect("读载荷失败")
+        .expect("载荷不存在");
+    let payload = tgm_app::delivery::build_delivery_payload(&payload).expect("构造载荷失败");
+    assert_eq!(payload.path, DeliveryPath::Reference);
+    assert_eq!(payload.sender_identity_id, receiver);
+    assert_eq!(payload.receiver_identity_id, Some(receiver.get()));
+    assert_eq!(payload.fallback_sender_identity_id, Some(pro.sender.get()));
+    assert!(payload.fallback_message.is_some());
+
+    // 持租约执行引用复制（假发送面，不连 Telegram）。
+    let fencing_token = acquire_lease(&world.app, Some(pro.tenant), receiver, "ref-a")
+        .await
+        .expect("抢租约失败")
+        .expect("租约应可获取");
+    let guard = LeaseGuard {
+        tenant_id: Some(pro.tenant),
+        identity_id: receiver,
+        worker_id: "ref-a".to_owned(),
+        fencing_token,
+    };
+    let transport = RecordingReferenceTransport {
+        error_code: Some("CONTENT_PROTECTED"),
+        ..Default::default()
+    };
+    let outcome = run_reference_once(&world.app, pro.tenant, &guard, true, &transport)
+        .await
+        .expect("引用执行失败");
+    assert!(matches!(
+        outcome,
+        DeliveryRunOutcome::Failed {
+            task_id,
+            ..
+        } if task_id == task
+    ));
+    assert_eq!(transport.seen.lock().expect("记录锁").len(), 1);
+    let (status, _, code) = task_state(&world, &pro, task).await;
     assert_eq!(status, "DEAD");
-    assert_eq!(code.as_deref(), Some("MEDIA_TOO_LARGE"));
+    assert_eq!(code.as_deref(), Some("PROTECTED_CONTENT"));
+
+    // 替代降级任务：Bot 发送、PENDING、带原因码与原消息链接。
+    let degraded: (i64, String, Option<String>, serde_json::Value) =
+        tgm_db::tenant::tenant_tx(&world.app, pro.tenant, |conn| {
+            Box::pin(async move {
+                sqlx::query_as(
+                    "SELECT id, status, last_error_code, payload_snapshot
+                       FROM delivery_tasks
+                      WHERE tenant_id = $1 AND payload_snapshot ->> 'path' = 'degraded'
+                      ORDER BY id DESC LIMIT 1",
+                )
+                .bind(pro.tenant.get())
+                .fetch_one(&mut *conn)
+                .await
+            })
+        })
+        .await
+        .expect("读降级替代任务失败");
+    assert_eq!(degraded.1, "PENDING");
+    assert_eq!(degraded.2.as_deref(), Some("PROTECTED_CONTENT"));
+    assert_eq!(degraded.3["replaces_task_id"], task);
+    assert!(
+        degraded.3["message"]["text"]
+            .as_str()
+            .expect("降级正文")
+            .contains("https://t.me/relay_src/13")
+    );
+    let bot_transport = RecordingTransport::default();
+    let outcome = run_delivery_once(&world.app, pro.tenant, pro.sender, &bot_transport)
+        .await
+        .expect("降级投递失败");
+    assert!(matches!(outcome, DeliveryRunOutcome::Done { .. }));
+    let (status, _, code) = task_state(&world, &pro, degraded.0).await;
+    assert_eq!(status, "DONE");
+    assert_eq!(
+        code.as_deref(),
+        Some("PROTECTED_CONTENT"),
+        "成功后原因码保留可查"
+    );
 }
 
 /// 下载写入 MinIO 与 media_archive；同内容第二个事件复用旧对象。
@@ -843,8 +1001,8 @@ async fn media_group_placeholder_and_oversized_member(admin: PgPool) {
         .expect("规则失败");
     let task = group_task(&world, &pro).await;
     let (status, _, code) = task_state(&world, &pro, task).await;
-    assert_eq!(status, "DEAD");
-    assert_eq!(code.as_deref(), Some("MEDIA_TOO_LARGE"));
+    assert_eq!(status, "PENDING", "媒体组含超限成员整组降级，不静默 DEAD");
+    assert_eq!(code.as_deref(), Some("REFERENCE_UNAVAILABLE"));
     assert_eq!(job_count(&world).await, 0);
     let transport = RecordingTransport::default();
     run_delivery_once(&world.app, free.tenant, free.sender, &transport)

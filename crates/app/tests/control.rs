@@ -937,7 +937,7 @@ async fn console_identity_page_exposes_safe_actions_without_tenant_parameters(ad
     assert!(html.contains("id=\"identity-qr-form\""));
     assert!(html.contains("id=\"identity-password-form\""));
     assert!(html.contains("仅 pro 档可用"));
-    assert!(html.contains("内测占位授权版本：custody-v0"));
+    assert!(html.contains("内测占位授权版本：custody-v1"));
     assert!(html.contains("canWrite?identityIntakeMarkup(body.items):''"));
     assert!(html.contains("item.kind==='mtproto'"));
     assert!(html.contains("input.value='';"));

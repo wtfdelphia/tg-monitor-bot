@@ -305,6 +305,7 @@ async fn stale_processed_plan_cannot_enqueue_new_work(injected: PgPool) -> TestR
         payload_snapshot: serde_json::json!({}),
         media_relay: false,
         dead_error_code: None,
+        degraded_reason: None,
     };
     assert!(matches!(
         repo::enqueue_delivery_tasks(&app, free, tenant_event, &[], &[task]).await,
@@ -578,6 +579,7 @@ async fn enqueue_preserves_shared_match_for_group_and_members(injected: PgPool) 
         }),
         media_relay: false,
         dead_error_code: None,
+        degraded_reason: None,
     };
     let writes = repo::enqueue_delivery_tasks(
         &app,

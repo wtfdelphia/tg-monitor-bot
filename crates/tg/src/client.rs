@@ -424,6 +424,14 @@ impl TelegramClient {
         }
     }
 
+    /// ADR-0041 引用发送句柄。可 Clone，交给独立任务，不占住收消息的 `&mut self`。
+    pub fn reference_sender(&self) -> ReferenceSender {
+        ReferenceSender {
+            client: self.client.clone(),
+            session: Arc::clone(&self.session),
+        }
+    }
+
     /// 上传一个媒体文件并以 `messages.sendMedia` 发出（带 `random_id`，重发由服务器去重）。
     ///
     /// PHOTO 走 `InputMediaUploadedPhoto`，其余走 Document 并带原 `mime_type` 与文件名。
@@ -536,42 +544,8 @@ impl TelegramClient {
             })
             .await
             .map_err(TelegramClientError::Invocation)?;
-        let media = match uploaded {
-            tl::enums::MessageMedia::Photo(photo) => match photo.photo {
-                Some(tl::enums::Photo::Photo(photo)) => tl::types::InputMediaPhoto {
-                    spoiler: false,
-                    live_photo: false,
-                    id: tl::types::InputPhoto {
-                        id: photo.id,
-                        access_hash: photo.access_hash,
-                        file_reference: photo.file_reference,
-                    }
-                    .into(),
-                    ttl_seconds: None,
-                    video: None,
-                }
-                .into(),
-                _ => return Err(TelegramClientError::SourceMediaMissing),
-            },
-            tl::enums::MessageMedia::Document(document) => match document.document {
-                Some(tl::enums::Document::Document(document)) => tl::types::InputMediaDocument {
-                    spoiler: false,
-                    id: tl::types::InputDocument {
-                        id: document.id,
-                        access_hash: document.access_hash,
-                        file_reference: document.file_reference,
-                    }
-                    .into(),
-                    ttl_seconds: None,
-                    query: None,
-                    video_cover: None,
-                    video_timestamp: None,
-                }
-                .into(),
-                _ => return Err(TelegramClientError::SourceMediaMissing),
-            },
-            _ => return Err(TelegramClientError::SourceMediaMissing),
-        };
+        let media = input_media_from_message_media(&uploaded)
+            .ok_or(TelegramClientError::SourceMediaMissing)?;
         Ok(AlbumMedia { media })
     }
 
@@ -816,6 +790,129 @@ impl MediaReader {
         Ok(MediaDownload {
             inner: self.client.iter_download(&media),
         })
+    }
+}
+
+/// 把一条消息现有的媒体转成可引用发送的 `InputMedia`（ADR-0041）。
+/// 只认 Photo 与 Document；其余媒体没有可复用的文档引用，返回 `None`。
+fn input_media_from_message_media(
+    media: &tl::enums::MessageMedia,
+) -> Option<tl::enums::InputMedia> {
+    match media {
+        tl::enums::MessageMedia::Photo(photo) => match &photo.photo {
+            Some(tl::enums::Photo::Photo(photo)) => Some(
+                tl::types::InputMediaPhoto {
+                    spoiler: false,
+                    live_photo: false,
+                    id: tl::types::InputPhoto {
+                        id: photo.id,
+                        access_hash: photo.access_hash,
+                        file_reference: photo.file_reference.clone(),
+                    }
+                    .into(),
+                    ttl_seconds: None,
+                    video: None,
+                }
+                .into(),
+            ),
+            _ => None,
+        },
+        tl::enums::MessageMedia::Document(document) => match &document.document {
+            Some(tl::enums::Document::Document(document)) => Some(
+                tl::types::InputMediaDocument {
+                    spoiler: false,
+                    id: tl::types::InputDocument {
+                        id: document.id,
+                        access_hash: document.access_hash,
+                        file_reference: document.file_reference.clone(),
+                    }
+                    .into(),
+                    ttl_seconds: None,
+                    query: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                }
+                .into(),
+            ),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// ADR-0041 引用发送句柄：只能把源消息已有的媒体引用发送到目标对话。
+///
+/// 与 [`MediaReader`] 同形状（可 Clone、独立任务持有），但这是采集身份
+/// 唯一的发送面：没有任意文本/任意媒体的发送方法，调用方必须先过
+/// 应用层白名单（任务路径、接收=发送身份、超限、授权版本）。
+#[derive(Clone)]
+pub struct ReferenceSender {
+    client: Client,
+    session: Arc<StoredSession>,
+}
+
+impl ReferenceSender {
+    /// 重新取一次源消息拿当前有效的文档引用，再以 `messages.sendMedia`
+    /// 发到目标对话。零下载、零上传；`random_id` 与既有投递同口径防重。
+    pub async fn send_reference(
+        &self,
+        source_tg_chat_id: i64,
+        source_tg_message_id: i64,
+        target_tg_chat_id: i64,
+        telegram_random_id: i64,
+        caption_html: &str,
+    ) -> Result<i64, TelegramClientError> {
+        validate_random_id(telegram_random_id)?;
+        let source = resolve_peer_ref(&self.client, &self.session, source_tg_chat_id).await?;
+        let message_id = i32::try_from(source_tg_message_id)
+            .map_err(|_| TelegramClientError::SourceMessageMissing)?;
+        let message = self
+            .client
+            .get_messages_by_id(source, &[message_id])
+            .await
+            .map_err(TelegramClientError::Invocation)?
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or(TelegramClientError::SourceMessageMissing)?;
+        let media = match &message.raw {
+            tl::enums::Message::Message(raw) => raw.media.as_ref(),
+            _ => None,
+        }
+        .ok_or(TelegramClientError::SourceMediaMissing)?;
+        let input_media =
+            input_media_from_message_media(media).ok_or(TelegramClientError::SourceMediaMissing)?;
+        let target = resolve_peer_ref(&self.client, &self.session, target_tg_chat_id).await?;
+        let (message, entities) = parsers::parse_html_message(caption_html);
+        let updates = self
+            .client
+            .invoke(&tl::functions::messages::SendMedia {
+                silent: false,
+                background: false,
+                clear_draft: false,
+                peer: target.into(),
+                reply_to: None,
+                media: input_media,
+                message,
+                random_id: telegram_random_id,
+                reply_markup: None,
+                entities: (!entities.is_empty()).then_some(entities),
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_floodskip: false,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await
+            .map_err(TelegramClientError::Invocation)?;
+        message_id_for_random_id(&updates, telegram_random_id)
+            .ok_or(TelegramClientError::MessageNotReturned)
     }
 }
 

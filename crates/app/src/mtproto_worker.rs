@@ -7,7 +7,9 @@
 //!
 //! - 续租失败是「立刻自杀」不是重试（spec/08 §4.3）：断开、退出该身份，不重连。
 //! - 事件与 session 落库都在事务里校验租约，僵尸 worker 写不进去。
-//! - 采集身份只读：这里只调 `next_incoming`、快照与 `getMe` 授权校验，不调任何发送方法（spec/08 §1.4）。
+//! - 采集身份默认只读：只调 `next_incoming`、快照与 `getMe` 授权校验；唯一例外是 ADR-0041
+//!   超过 50 MiB 的同身份引用复制，经应用层白名单后由 `ReferenceSender` 引用发送自己采集的媒体
+//!   到租户自己的目标频道，禁止任意文本/媒体发送（spec/08 §1.4）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,6 +31,7 @@ use tgm_tg::{IncomingMessage, TelegramClient, TelegramClientError};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::delivery::{DeliveryRunOutcome, run_reference_once};
 use crate::media_relay::{MediaStore, RelayOutcome, run_relay_once};
 use crate::mtproto_session::{SessionStoreError, load_session};
 
@@ -248,6 +251,14 @@ async fn run_leased(
         let interval = config.renew_interval;
         tokio::spawn(async move { relay_loop(&pool, &lease, &reader, &store, interval).await })
     });
+    // ADR-0041 引用复制在独立任务里跑，与中转下载同持租约；不依赖对象存储。
+    let reference_task = {
+        let pool = pool.clone();
+        let lease = lease.clone();
+        let sender = client.reference_sender();
+        let interval = config.renew_interval;
+        tokio::spawn(async move { reference_loop(&pool, tenant, &lease, &sender, interval).await })
+    };
     let mut lifecycle_check = tokio::time::interval(Duration::from_secs(1));
     let exit = async { loop {
         tokio::select! {
@@ -322,6 +333,8 @@ async fn run_leased(
         task.abort();
         let _ = task.await;
     }
+    reference_task.abort();
+    let _ = reference_task.await;
     match exit {
         Ok(IdentityExit::Shutdown) => {
             // 退出前落最后一次，下次启动从这里续上更新状态。失败只记日志，不影响退出。
@@ -381,6 +394,39 @@ async fn relay_loop(
             Ok(RelayOutcome::Idle) => {}
             Err(error) => {
                 tracing::warn!(error = %error, identity_id = lease.identity_id.get(), "媒体中转扫描失败，下个周期重试");
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// 本身份的引用复制循环：执行时复查新版 custody 授权，未确认只降级不发送。
+async fn reference_loop(
+    pool: &PgPool,
+    tenant: TenantId,
+    lease: &LeaseGuard,
+    sender: &tgm_tg::ReferenceSender,
+    interval: Duration,
+) {
+    loop {
+        let custody_current = match tgm_db::credentials::latest_custody_consent(pool, tenant).await
+        {
+            Ok(latest) => latest.as_deref() == Some(crate::control::CUSTODY_CONSENT_TEXT_VERSION),
+            Err(error) => {
+                tracing::warn!(error = %error, identity_id = lease.identity_id.get(), "读取 custody 授权失败，引用复制按未授权处理");
+                false
+            }
+        };
+        match run_reference_once(pool, tenant, lease, custody_current, sender).await {
+            Ok(
+                DeliveryRunOutcome::Done { .. }
+                | DeliveryRunOutcome::Failed { .. }
+                | DeliveryRunOutcome::Uncertain { .. }
+                | DeliveryRunOutcome::Cancelled { .. },
+            ) => continue,
+            Ok(DeliveryRunOutcome::Idle | DeliveryRunOutcome::Deferred { .. }) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, identity_id = lease.identity_id.get(), "引用复制扫描失败，下个周期重试");
             }
         }
         tokio::time::sleep(interval).await;
