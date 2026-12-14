@@ -5517,7 +5517,8 @@
         "required": [
           "id",
           "kind",
-          "status"
+          "status",
+          "shared"
         ],
         "properties": {
           "display_name": {
@@ -5538,6 +5539,10 @@
           },
           "kind": {
             "type": "string"
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "平台共享身份；不能用作源订阅接收身份。"
           },
           "status": {
             "type": "string"
@@ -6770,6 +6775,19 @@
           "discovered"
         ],
         "properties": {
+          "authorized_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorized_by": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "discovered": {
             "type": "boolean"
           },

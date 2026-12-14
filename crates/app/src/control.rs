@@ -277,6 +277,8 @@ pub struct IdentityResponse {
     pub display_name: Option<String>,
     pub status: String,
     pub flood_wait_until: Option<String>,
+    /// 平台共享身份；不能用作源订阅接收身份。
+    pub shared: bool,
 }
 
 /// 提交 Bot Token。刻意不派生 `Debug`：token 明文不能经任何格式化路径出去。
@@ -1722,6 +1724,8 @@ pub struct SourceSubscriptionResponse {
     pub receiver_identity_id: i64,
     pub enabled: bool,
     pub discovered: bool,
+    pub authorized_by: Option<i64>,
+    pub authorized_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -2230,6 +2234,7 @@ async fn create_bot_identity(
             display_name,
             status: "offline".to_owned(),
             flood_wait_until: None,
+            shared: false,
         }),
     ))
 }
@@ -2569,6 +2574,7 @@ async fn persist_qr_login(
                     display_name: authorized.display_name,
                     status,
                     flood_wait_until: None,
+                    shared: false,
                 }),
                 ..qr_status("confirmed")
             })
@@ -2868,6 +2874,7 @@ fn identity_response(record: tgm_db::repo::IdentityRecord) -> IdentityResponse {
         display_name: record.display_name,
         status: record.status,
         flood_wait_until: record.flood_wait_until,
+        shared: record.shared,
     }
 }
 
@@ -4575,6 +4582,8 @@ fn source_response(record: tgm_db::repo::SourceSubscriptionRecord) -> SourceSubs
         receiver_identity_id: record.receiver_identity_id,
         enabled: record.enabled,
         discovered: record.discovered,
+        authorized_by: record.authorized_by,
+        authorized_at: record.authorized_at,
     }
 }
 
@@ -4661,6 +4670,7 @@ async fn create_source(
         tgm_db::repo::SourceSubscriptionCreateInput {
             tg_chat_id,
             receiver_identity_id,
+            authorized_by: auth.actor_user_id(),
         },
     )
     .await

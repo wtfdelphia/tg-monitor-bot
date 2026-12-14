@@ -3472,6 +3472,158 @@ async fn source_router_hides_cross_tenant_rows_and_allows_owner_writes(admin: Pg
 }
 
 #[sqlx::test(migrations = "../../migrations-test")]
+async fn source_create_records_authorizer_and_allows_enable(admin: PgPool) {
+    let (app, admin) = support::pools(admin).await;
+    let tenant = support::seed_tenant(&admin, "control-source-auth", 6101).await;
+    let identity = support::seed_identity(&admin, tenant).await;
+    let owner = AuthContext::new(tenant, 6101, TenantRole::Owner, AuthSource::Web);
+
+    // 手工添加即授权：创建写入 authorized_by/authorized_at，默认停用，随后可启用。
+    let create = router(ControlPlaneState::new(app.clone()))
+        .oneshot(with_auth(
+            request(
+                "POST",
+                "/api/v1/sources",
+                Body::from(
+                    json!({ "chat": "-6101", "receiver_identity_id": identity.get() }).to_string(),
+                ),
+            ),
+            owner,
+        ))
+        .await
+        .expect("执行来源创建请求失败");
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    assert_eq!(created["enabled"], false);
+    assert_eq!(created["authorized_by"], 6101);
+    assert!(!created["authorized_at"].is_null());
+    let source_id = created["id"].as_i64().expect("创建来源 ID 缺失");
+
+    let enable = router(ControlPlaneState::new(app.clone()))
+        .oneshot(with_auth(
+            request(
+                "PATCH",
+                &format!("/api/v1/sources/{source_id}"),
+                Body::from(json!({ "enabled": true }).to_string()),
+            ),
+            owner,
+        ))
+        .await
+        .expect("执行来源启用请求失败");
+    assert_eq!(enable.status(), StatusCode::OK);
+    assert_eq!(response_json(enable).await["enabled"], true);
+
+    // 重复创建复用同一行：不覆盖原授权人，也不改变 enabled。
+    let admin_auth = AuthContext::new(tenant, 6102, TenantRole::Admin, AuthSource::Web);
+    let duplicate = router(ControlPlaneState::new(app.clone()))
+        .oneshot(with_auth(
+            request(
+                "POST",
+                "/api/v1/sources",
+                Body::from(
+                    json!({ "chat": "-6101", "receiver_identity_id": identity.get() }).to_string(),
+                ),
+            ),
+            admin_auth,
+        ))
+        .await
+        .expect("执行重复来源创建请求失败");
+    assert_eq!(duplicate.status(), StatusCode::CREATED);
+    let duplicate = response_json(duplicate).await;
+    assert_eq!(duplicate["id"], source_id);
+    assert_eq!(duplicate["authorized_by"], 6101);
+    assert_eq!(duplicate["enabled"], true);
+
+    // 历史待授权行（authorized_by 为空）：启用仍被拒；重新添加补齐授权后可启用。
+    let pending_id: i64 = sqlx::query_scalar(
+        "INSERT INTO source_subscriptions
+            (tenant_id, tg_chat_id, receiver_identity_id, enabled)
+         VALUES ($1, -6102, $2, FALSE)
+         RETURNING id",
+    )
+    .bind(tenant)
+    .bind(identity)
+    .fetch_one(admin.raw())
+    .await
+    .expect("创建待授权来源失败");
+    let rejected = router(ControlPlaneState::new(app.clone()))
+        .oneshot(with_auth(
+            request(
+                "PATCH",
+                &format!("/api/v1/sources/{pending_id}"),
+                Body::from(json!({ "enabled": true }).to_string()),
+            ),
+            owner,
+        ))
+        .await
+        .expect("执行待授权来源启用请求失败");
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
+    let reauthorize = router(ControlPlaneState::new(app.clone()))
+        .oneshot(with_auth(
+            request(
+                "POST",
+                "/api/v1/sources",
+                Body::from(
+                    json!({ "chat": "-6102", "receiver_identity_id": identity.get() }).to_string(),
+                ),
+            ),
+            owner,
+        ))
+        .await
+        .expect("执行待授权来源重新添加请求失败");
+    assert_eq!(reauthorize.status(), StatusCode::CREATED);
+    let reauthorize = response_json(reauthorize).await;
+    assert_eq!(reauthorize["id"], pending_id);
+    assert_eq!(reauthorize["authorized_by"], 6101);
+    assert_eq!(reauthorize["enabled"], false);
+
+    let enable_pending = router(ControlPlaneState::new(app.clone()))
+        .oneshot(with_auth(
+            request(
+                "PATCH",
+                &format!("/api/v1/sources/{pending_id}"),
+                Body::from(json!({ "enabled": true }).to_string()),
+            ),
+            owner,
+        ))
+        .await
+        .expect("执行补齐授权后启用请求失败");
+    assert_eq!(enable_pending.status(), StatusCode::OK);
+    assert_eq!(response_json(enable_pending).await["enabled"], true);
+
+    // 身份列表标记共享身份，console 源频道页据此过滤不可作接收的身份。
+    let shared_identity: i64 = sqlx::query_scalar(
+        "INSERT INTO identities (kind, tenant_id, display_name, status)
+         VALUES ('bot', NULL, 'shared-demo', 'online')
+         RETURNING id",
+    )
+    .fetch_one(admin.raw())
+    .await
+    .expect("创建共享演示身份失败");
+    let identities = router(ControlPlaneState::new(app))
+        .oneshot(with_auth(
+            request("GET", "/api/v1/identities", Body::empty()),
+            owner,
+        ))
+        .await
+        .expect("查询身份列表失败");
+    assert_eq!(identities.status(), StatusCode::OK);
+    let identities = response_json(identities).await;
+    let items = identities["items"].as_array().expect("身份列表缺失");
+    let own = items
+        .iter()
+        .find(|item| item["id"] == identity.get())
+        .expect("自有身份缺失");
+    assert_eq!(own["shared"], false);
+    let shared = items
+        .iter()
+        .find(|item| item["id"] == shared_identity)
+        .expect("共享身份缺失");
+    assert_eq!(shared["shared"], true);
+}
+
+#[sqlx::test(migrations = "../../migrations-test")]
 async fn identity_router_lists_owned_and_shared_identities(admin: PgPool) {
     let (app, admin) = support::pools(admin).await;
     let tenant_a = support::seed_tenant(&admin, "identity-tenant-a", 5201).await;
