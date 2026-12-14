@@ -10,8 +10,8 @@ pub mod client;
 pub mod session;
 
 pub use client::{
-    AlbumMedia, IncomingMessage, MediaDownload, MediaReader, TelegramClient, TelegramClientError,
-    TelegramDeliveryAction, UploadMedia, telegram_text_len,
+    AlbumMedia, IncomingMessage, MediaDownload, MediaReader, ReferenceSender, TelegramClient,
+    TelegramClientError, TelegramDeliveryAction, UploadMedia, telegram_text_len,
 };
 pub use session::{StoredSession, StoredSessionError};
 

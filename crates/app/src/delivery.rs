@@ -9,12 +9,15 @@ use sqlx::types::chrono::Utc;
 use tgm_core::error::AppError;
 use tgm_core::ids::IdentityId;
 use tgm_db::repo::{
-    DeliveryTaskFailureInput, DeliveryTaskFailureStatus, DeliveryTaskPayloadRecord,
-    MediaRelayStateRecord, claim_due_delivery_task, complete_delivery_task, defer_delivery_task,
-    load_delivery_task_payload, load_media_group_relay_for_task, load_media_relay_for_task,
-    record_delivery_failure, recover_stale_delivery_tasks,
+    DeliveryTaskFailureInput, DeliveryTaskFailureStatus, DeliveryTaskPayloadRecord, LeaseGuard,
+    MediaRelayStateRecord, claim_due_delivery_task, claim_reference_delivery_task,
+    complete_delivery_task, defer_delivery_task, load_delivery_task_payload,
+    load_media_group_relay_for_task, load_media_relay_for_task, record_delivery_failure,
+    recover_stale_delivery_tasks, replace_reference_with_degraded,
 };
-use tgm_tg::{TelegramClient, TelegramDeliveryAction, UploadMedia, telegram_text_len};
+use tgm_tg::{
+    ReferenceSender, TelegramClient, TelegramDeliveryAction, UploadMedia, telegram_text_len,
+};
 
 use crate::media_relay::MediaStore;
 use tokio::sync::watch;
@@ -27,6 +30,13 @@ pub const CAPTION_MAX_LEN: usize = 1024;
 pub const MESSAGE_MAX_LEN: usize = 4096;
 /// 媒体还没下载好时推后多久再看。
 const MEDIA_WAIT_SECONDS: i64 = 10;
+/// ADR-0041：引用复制不可用（源消息/媒体引用失效、条件不满足等）。
+pub const REFERENCE_UNAVAILABLE: &str = "REFERENCE_UNAVAILABLE";
+/// ADR-0041：源内容受保护，平台拒绝引用复制。
+pub const PROTECTED_CONTENT: &str = "PROTECTED_CONTENT";
+/// ADR-0041：采集身份不在目标频道或没有发帖权限。
+pub const SENDER_NOT_IN_TARGET: &str = "SENDER_NOT_IN_TARGET";
+const DEGRADED_REASON_PLACEHOLDER: &str = "{degraded_reason}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryParseMode {
@@ -48,6 +58,22 @@ pub enum DeliveryAction {
     Resend,
 }
 
+/// ADR-0041 双路径路由标记。旧快照缺省为 `Standard`，形状不变。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryPath {
+    #[default]
+    Standard,
+    Reference,
+    Degraded,
+}
+
+impl DeliveryPath {
+    fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryPayload {
     pub task_id: i64,
@@ -62,6 +88,16 @@ pub struct DeliveryPayload {
     /// pro 档跨身份中转：已下载到对象存储的媒体。`None` = 不走中转。
     pub media: Option<DeliveryMedia>,
     pub media_group: Vec<DeliveryMedia>,
+    /// ADR-0041 路由路径；`Standard` 为既有 Bot 中转/文字/FORWARD。
+    pub path: DeliveryPath,
+    /// 采集该消息的身份 id（引用复制白名单校验用）。
+    pub receiver_identity_id: Option<i64>,
+    pub file_size: Option<i64>,
+    /// 引用失败时发送降级通知的 Bot 身份 id。
+    pub fallback_sender_identity_id: Option<i64>,
+    pub fallback_message: Option<RenderedDeliveryMessage>,
+    pub degraded_reason: Option<String>,
+    pub replaces_task_id: Option<i64>,
 }
 
 /// 中转 job 就绪后 delivery 要上传的对象。
@@ -92,6 +128,20 @@ struct DeliverySnapshot {
     /// 文字与 pro 档快照的形状与之前一致。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     text_only: bool,
+    #[serde(default, skip_serializing_if = "DeliveryPath::is_standard")]
+    path: DeliveryPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiver_identity_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_sender_identity_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_message: Option<RenderedDeliveryMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    degraded_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces_task_id: Option<i64>,
 }
 
 /// 媒体 + 说明怎么发（片 2 批准记录：超过 1024 拆成「媒体 + 一条文字」）。
@@ -321,6 +371,12 @@ impl TelegramDeliveryTransport {
 impl DeliveryTransport for TelegramDeliveryTransport {
     async fn deliver(&self, payload: DeliveryPayload) -> Result<i64, DeliverySendError> {
         let _admission = self.admit().await?;
+        if payload.path == DeliveryPath::Reference {
+            return Err(send_error(
+                REFERENCE_UNAVAILABLE,
+                "引用复制任务不能由 Bot 发送身份执行",
+            ));
+        }
         if !payload.media_group.is_empty() {
             return self.deliver_media_group(&payload).await;
         }
@@ -571,12 +627,20 @@ pub fn build_delivery_payload(
         text_only: snapshot.text_only,
         media: None,
         media_group: Vec::new(),
+        path: snapshot.path,
+        receiver_identity_id: snapshot.receiver_identity_id,
+        file_size: snapshot.file_size,
+        fallback_sender_identity_id: snapshot.fallback_sender_identity_id,
+        fallback_message: snapshot.fallback_message,
+        degraded_reason: snapshot.degraded_reason,
+        replaces_task_id: snapshot.replaces_task_id,
     })
 }
 
 /// 这条任务要不要等跨身份中转：COPY / RESEND 的非文字媒体，且不是 free 档的只发文字。
 pub fn needs_media_relay(payload: &DeliveryPayload) -> bool {
-    payload.action != DeliveryAction::Forward
+    payload.path == DeliveryPath::Standard
+        && payload.action != DeliveryAction::Forward
         && !payload.text_only
         && payload
             .source
@@ -585,17 +649,75 @@ pub fn needs_media_relay(payload: &DeliveryPayload) -> bool {
             .is_some_and(|media_type| media_type != "TEXT")
 }
 
+/// 冻结快照时的路由选项（ADR-0041）。`Standard` 时其余字段全空，快照形状与旧版一致。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FreezeDeliveryOptions {
+    pub text_only: bool,
+    pub path: DeliveryPath,
+    pub receiver_identity_id: Option<i64>,
+    pub file_size: Option<i64>,
+    pub fallback_sender_identity_id: Option<i64>,
+    pub degraded_reason: Option<String>,
+}
+
+fn degraded_notice_message(
+    event: &tgm_db::repo::TenantEventRecord,
+    reason: &str,
+) -> RenderedDeliveryMessage {
+    let summary = event
+        .caption
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            event
+                .text
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| {
+            event
+                .file_name
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or("大文件媒体");
+    let summary: String = summary.chars().take(500).collect();
+    let title = event
+        .chat_title
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| format!("来源：{}\n", escape_html(value)))
+        .unwrap_or_default();
+    let link = message_link(
+        event.username.as_deref().filter(|value| !value.is_empty()),
+        event.tg_chat_id,
+        event.tg_message_id,
+    );
+    RenderedDeliveryMessage {
+        text: format!(
+            "[大文件未直接投递]\n{title}{}\n原因：{}（文件超过 50 MiB 中转上限，引用复制未完成）\n原消息：{}",
+            escape_html(&summary),
+            escape_html(reason),
+            escape_html(&link)
+        ),
+        parse_mode: DeliveryParseMode::Html,
+    }
+}
+
 /// `text_only`：free 档的媒体消息只发文字。正文用 caption，没有 caption 时用占位说明
 /// 「[媒体：<media_type>] <来源链接>」，照常走模板渲染（片 2 提案）。
+/// ADR-0041：`Reference` 冻结正常说明 + 预渲染降级通知；`Degraded` 直接冻结降级通知。
 pub(crate) fn freeze_delivery_snapshot(
     event: &tgm_db::repo::TenantEventRecord,
     rule_snapshot: &Value,
     matched_keywords: &[String],
-    text_only: bool,
+    options: FreezeDeliveryOptions,
     members: &[tgm_db::repo::MediaGroupMemberRecord],
 ) -> Result<Value, AppError> {
+    let text_only = options.text_only || options.path == DeliveryPath::Degraded;
     let replacements = parse_replacements(Some(rule_snapshot))?;
     let placeholder = (text_only
+        && options.path != DeliveryPath::Degraded
         && event.text.as_deref().unwrap_or_default().is_empty()
         && event.caption.as_deref().unwrap_or_default().is_empty())
     .then(|| {
@@ -613,21 +735,33 @@ pub(crate) fn freeze_delivery_snapshot(
             )
         }
     });
-    let message = render_delivery_message(DeliveryRenderInput {
-        template: rule_snapshot
-            .get("rule")
-            .and_then(|rule| rule.get("template"))
-            .and_then(Value::as_str),
-        text: event.text.as_deref(),
-        caption: placeholder.as_deref().or(event.caption.as_deref()),
-        chat_title: event.chat_title.as_deref(),
-        username: event.username.as_deref(),
-        sender_id: event.sender_id,
-        matched_keywords,
-        tg_chat_id: event.tg_chat_id,
-        tg_message_id: event.tg_message_id,
-        replacements: &replacements,
-    })?;
+    let message = if options.path == DeliveryPath::Degraded {
+        degraded_notice_message(
+            event,
+            options
+                .degraded_reason
+                .as_deref()
+                .unwrap_or(REFERENCE_UNAVAILABLE),
+        )
+    } else {
+        render_delivery_message(DeliveryRenderInput {
+            template: rule_snapshot
+                .get("rule")
+                .and_then(|rule| rule.get("template"))
+                .and_then(Value::as_str),
+            text: event.text.as_deref(),
+            caption: placeholder.as_deref().or(event.caption.as_deref()),
+            chat_title: event.chat_title.as_deref(),
+            username: event.username.as_deref(),
+            sender_id: event.sender_id,
+            matched_keywords,
+            tg_chat_id: event.tg_chat_id,
+            tg_message_id: event.tg_message_id,
+            replacements: &replacements,
+        })?
+    };
+    let fallback_message = (options.path == DeliveryPath::Reference)
+        .then(|| degraded_notice_message(event, DEGRADED_REASON_PLACEHOLDER));
     serde_json::to_value(DeliverySnapshot {
         source: DeliverySourceMessage {
             tg_chat_id: event.tg_chat_id,
@@ -637,6 +771,13 @@ pub(crate) fn freeze_delivery_snapshot(
         },
         message,
         text_only,
+        path: options.path,
+        receiver_identity_id: options.receiver_identity_id,
+        file_size: options.file_size,
+        fallback_sender_identity_id: options.fallback_sender_identity_id,
+        fallback_message,
+        degraded_reason: options.degraded_reason,
+        replaces_task_id: None,
     })
     .map_err(|_| invalid_payload("序列化投递快照失败"))
 }
@@ -747,6 +888,9 @@ pub async fn run_delivery_once<T: DeliveryTransport + ?Sized>(
             .await;
         }
     };
+    if payload.path == DeliveryPath::Reference {
+        return degrade_reference_task(pool, tenant, &task, &payload, REFERENCE_UNAVAILABLE).await;
+    }
     if needs_media_relay(&payload) && !payload.source.group_message_ids.is_empty() {
         let states = load_media_group_relay_for_task(pool, tenant, task.id).await?;
         if states.len() != payload.source.group_message_ids.len() {
@@ -825,6 +969,285 @@ pub async fn run_delivery_once<T: DeliveryTransport + ?Sized>(
                 task.id,
                 DeliveryTaskFailureInput {
                     status,
+                    attempt_count: decision.attempt_count,
+                    next_retry_at,
+                    error_code: error.code,
+                    error_message: error.message,
+                    latency_ms: Some(
+                        i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX),
+                    ),
+                },
+            )
+            .await?;
+            if written
+                .as_ref()
+                .is_some_and(|record| record.status == "SENDING")
+            {
+                return Ok(DeliveryRunOutcome::Uncertain { task_id: task.id });
+            }
+            if written
+                .as_ref()
+                .is_some_and(|record| record.status == "CANCELLED")
+            {
+                return Ok(DeliveryRunOutcome::Cancelled { task_id: task.id });
+            }
+            Ok(DeliveryRunOutcome::Failed {
+                task_id: task.id,
+                status: decision.status,
+                attempt_count: decision.attempt_count,
+            })
+        }
+    }
+}
+
+/// ADR-0041 引用发送面。实现只能引用发送源消息已有媒体，没有任意文本发送。
+#[async_trait::async_trait]
+pub trait ReferenceTransport: Send + Sync {
+    async fn send_reference(&self, payload: &DeliveryPayload) -> Result<i64, DeliverySendError>;
+}
+
+#[async_trait::async_trait]
+impl ReferenceTransport for ReferenceSender {
+    async fn send_reference(&self, payload: &DeliveryPayload) -> Result<i64, DeliverySendError> {
+        self.send_reference(
+            payload.source.tg_chat_id,
+            payload.source.tg_message_id,
+            payload.target_tg_chat_id,
+            payload.telegram_random_id,
+            &payload.message.text,
+        )
+        .await
+        .map_err(tg_send_error)
+    }
+}
+
+/// 执行侧白名单的原始输入（便于单测；`IdentityId` 无公开构造器）。
+#[derive(Debug, Clone, Copy)]
+pub struct ReferenceWhitelistInput<'a> {
+    pub path: DeliveryPath,
+    pub action: DeliveryAction,
+    pub sender_identity_id: i64,
+    pub lease_identity_id: i64,
+    pub receiver_identity_id: Option<i64>,
+    pub file_size: Option<i64>,
+    pub media_group: bool,
+    pub media_type: Option<&'a str>,
+    pub has_fallback: bool,
+    pub caption_single: bool,
+}
+
+pub fn reference_whitelist_ok(input: ReferenceWhitelistInput<'_>) -> bool {
+    input.path == DeliveryPath::Reference
+        && matches!(input.action, DeliveryAction::Copy | DeliveryAction::Resend)
+        && input.sender_identity_id == input.lease_identity_id
+        && input.receiver_identity_id == Some(input.lease_identity_id)
+        && input
+            .file_size
+            .is_some_and(|size| size > crate::media_relay::MEDIA_RELAY_MAX_BYTES)
+        && !input.media_group
+        && input
+            .media_type
+            .is_some_and(|media_type| media_type != "TEXT")
+        && input.has_fallback
+        && input.caption_single
+}
+
+/// 执行侧白名单（ADR-0041 / ADR-0033 窄例外）：任一条件不满足都拒绝引用发送，
+/// 返回应写入降级通知的原因码。禁止任意文本、任意媒体、替他人采集内容发送。
+pub fn validate_reference_payload(
+    payload: &DeliveryPayload,
+    sender_identity_id: IdentityId,
+) -> Result<(), &'static str> {
+    let valid = reference_whitelist_ok(ReferenceWhitelistInput {
+        path: payload.path,
+        action: payload.action,
+        sender_identity_id: payload.sender_identity_id.get(),
+        lease_identity_id: sender_identity_id.get(),
+        receiver_identity_id: payload.receiver_identity_id,
+        file_size: payload.file_size,
+        media_group: !payload.source.group_message_ids.is_empty(),
+        media_type: payload.source.media_type.as_deref(),
+        has_fallback: payload.fallback_sender_identity_id.is_some()
+            && payload.fallback_message.is_some(),
+        caption_single: caption_plan(telegram_text_len(&payload.message.text))
+            == CaptionPlan::Single,
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(REFERENCE_UNAVAILABLE)
+    }
+}
+
+/// 把 Telegram RPC/本地错误码映射为 ADR-0041 终态原因码。
+/// `None` = 瞬时/不确定错误，走既有重试阶梯，不立即降级。
+pub fn reference_failure_reason(code: &str) -> Option<&'static str> {
+    let upper = code.to_ascii_uppercase();
+    match upper.as_str() {
+        "CONTENT_PROTECTED"
+        | "PROTECTED_CONTENT"
+        | "CHAT_FORWARDS_RESTRICTED"
+        | "FORWARDS_RESTRICTED"
+        | "MEDIA_PROTECTED" => Some(PROTECTED_CONTENT),
+        "CHAT_WRITE_FORBIDDEN"
+        | "CHATWRITEFORBIDDEN"
+        | "USER_NOT_PARTICIPANT"
+        | "CHANNEL_PRIVATE"
+        | "CHANNEL_INVALID"
+        | "CHANNEL_NOT_FOUND"
+        | "PEER_ID_INVALID"
+        | "CHAT_ADMIN_REQUIRED"
+        | "USER_BANNED_IN_CHANNEL"
+        | "FORBIDDEN" => Some(SENDER_NOT_IN_TARGET),
+        "REFERENCE_UNAVAILABLE"
+        | "SOURCE_MESSAGE_MISSING"
+        | "SOURCE_MEDIA_MISSING"
+        | "SOURCEMESSAGEMISSING"
+        | "SOURCEMEDIAMISSING"
+        | "FILE_REFERENCE_EXPIRED"
+        | "FILE_REFERENCE_INVALID"
+        | "MEDIA_INVALID"
+        | "MEDIA_CAPTION_TOO_LONG"
+        | "MESSAGE_TOO_LONG" => Some(REFERENCE_UNAVAILABLE),
+        _ => None,
+    }
+}
+
+fn degraded_snapshot_for_reference(
+    payload: &DeliveryPayload,
+    reason: &str,
+) -> Result<Value, AppError> {
+    let mut message = payload
+        .fallback_message
+        .clone()
+        .ok_or_else(|| invalid_payload("引用任务缺少降级通知快照"))?;
+    message.text = message.text.replace(DEGRADED_REASON_PLACEHOLDER, reason);
+    serde_json::to_value(DeliverySnapshot {
+        source: payload.source.clone(),
+        message,
+        text_only: true,
+        path: DeliveryPath::Degraded,
+        receiver_identity_id: payload.receiver_identity_id,
+        file_size: payload.file_size,
+        fallback_sender_identity_id: None,
+        fallback_message: None,
+        degraded_reason: Some(reason.to_owned()),
+        replaces_task_id: Some(payload.task_id),
+    })
+    .map_err(|_| invalid_payload("序列化降级通知快照失败"))
+}
+
+async fn degrade_reference_task(
+    pool: &PgPool,
+    tenant: tgm_core::ids::TenantId,
+    task: &tgm_db::repo::DeliveryTaskRecord,
+    payload: &DeliveryPayload,
+    reason: &str,
+) -> Result<DeliveryRunOutcome, AppError> {
+    let Some(fallback_sender) = payload.fallback_sender_identity_id else {
+        return record_dead(pool, tenant, task, reason.to_owned(), None).await;
+    };
+    let snapshot = match degraded_snapshot_for_reference(payload, reason) {
+        Ok(snapshot) => snapshot,
+        Err(_) => return record_dead(pool, tenant, task, reason.to_owned(), None).await,
+    };
+    let replaced =
+        replace_reference_with_degraded(pool, tenant, task.id, reason, fallback_sender, snapshot)
+            .await?;
+    if replaced.is_none() {
+        return Ok(DeliveryRunOutcome::Cancelled { task_id: task.id });
+    }
+    Ok(DeliveryRunOutcome::Failed {
+        task_id: task.id,
+        status: DeliveryDecisionStatus::Dead,
+        attempt_count: task.attempt_count.saturating_add(1),
+    })
+}
+
+/// ADR-0041：mtproto-worker 持租约执行一条引用复制任务。
+/// `custody_current` 为执行时复查的新版授权状态；未确认新版只降级、不发送。
+pub async fn run_reference_once<T: ReferenceTransport + ?Sized>(
+    pool: &PgPool,
+    tenant: tgm_core::ids::TenantId,
+    lease: &LeaseGuard,
+    custody_current: bool,
+    transport: &T,
+) -> Result<DeliveryRunOutcome, AppError> {
+    recover_stale_delivery_tasks(pool, tenant, lease.identity_id, 60).await?;
+    let Some(task) = claim_reference_delivery_task(pool, tenant, lease).await? else {
+        return Ok(DeliveryRunOutcome::Idle);
+    };
+    let payload = match load_delivery_task_payload(pool, tenant, task.id).await? {
+        Some(record) => build_delivery_payload(&record),
+        None => Err(invalid_payload("投递任务载荷不存在")),
+    };
+    let payload = match payload {
+        Ok(payload) => payload,
+        Err(error) => {
+            return record_dead(
+                pool,
+                tenant,
+                &task,
+                REFERENCE_UNAVAILABLE.to_owned(),
+                Some(error.to_string()),
+            )
+            .await;
+        }
+    };
+    if !custody_current {
+        return degrade_reference_task(pool, tenant, &task, &payload, REFERENCE_UNAVAILABLE).await;
+    }
+    if let Err(reason) = validate_reference_payload(&payload, lease.identity_id) {
+        return degrade_reference_task(pool, tenant, &task, &payload, reason).await;
+    }
+    let started = std::time::Instant::now();
+    let admission = tgm_db::lifecycle::WorkerGuard::acquire(pool, tenant).await?;
+    let sent = match admission {
+        Some(_admission) => transport.send_reference(&payload).await,
+        None => Err(send_error("TENANT_INACTIVE", "租户已暂停，未执行发送")),
+    };
+    match sent {
+        Ok(telegram_message_id) => {
+            let latency_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+            if !complete_delivery_task(pool, tenant, task.id, telegram_message_id, Some(latency_ms))
+                .await?
+            {
+                return Err(internal_delivery_error("引用投递任务完成状态丢失"));
+            }
+            Ok(DeliveryRunOutcome::Done {
+                task_id: task.id,
+                telegram_message_id,
+            })
+        }
+        Err(error) => {
+            if let Some(reason) = reference_failure_reason(&error.code) {
+                return degrade_reference_task(pool, tenant, &task, &payload, reason).await;
+            }
+            let decision = decide_failure(
+                task.attempt_count,
+                DeliveryErrorKind::from_code(&error.code, error.flood_wait_seconds),
+                0,
+            );
+            // 重试耗尽也不静默 DEAD：转降级通知，原因码保留。
+            if decision.status == DeliveryDecisionStatus::Dead {
+                return degrade_reference_task(
+                    pool,
+                    tenant,
+                    &task,
+                    &payload,
+                    REFERENCE_UNAVAILABLE,
+                )
+                .await;
+            }
+            let next_retry_at = decision
+                .next_retry_after_seconds
+                .map(|seconds| Utc::now() + std::time::Duration::from_secs(seconds as u64));
+            let written = record_delivery_failure(
+                pool,
+                tenant,
+                task.id,
+                DeliveryTaskFailureInput {
+                    status: DeliveryTaskFailureStatus::Pending,
                     attempt_count: decision.attempt_count,
                     next_retry_at,
                     error_code: error.code,
@@ -1029,6 +1452,9 @@ impl DeliveryErrorKind {
         }
         if [
             "CONTENT_PROTECTED",
+            "PROTECTED_CONTENT",
+            "REFERENCE_UNAVAILABLE",
+            "SENDER_NOT_IN_TARGET",
             "FORBIDDEN",
             "CHAT_WRITE_FORBIDDEN",
             "ChatWriteForbidden",
@@ -1123,9 +1549,12 @@ pub fn decide_failure(
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        DeliveryDecisionStatus, DeliveryErrorKind, DeliveryParseMode, DeliveryRenderInput,
-        DeliveryReplacement, MAX_WORKER_RETRY_DELAY, MIN_WORKER_RETRY_DELAY, decide_failure,
-        next_delivery_retry_delay, render_delivery_message,
+        DeliveryAction, DeliveryDecisionStatus, DeliveryErrorKind, DeliveryParseMode, DeliveryPath,
+        DeliveryRenderInput, DeliveryReplacement, DeliverySnapshot, DeliverySourceMessage,
+        MAX_WORKER_RETRY_DELAY, MIN_WORKER_RETRY_DELAY, PROTECTED_CONTENT, REFERENCE_UNAVAILABLE,
+        ReferenceWhitelistInput, RenderedDeliveryMessage, SENDER_NOT_IN_TARGET, decide_failure,
+        next_delivery_retry_delay, reference_failure_reason, reference_whitelist_ok,
+        render_delivery_message,
     };
     use std::time::Duration;
 
@@ -1409,5 +1838,166 @@ mod tests {
             next_delivery_retry_delay(MAX_WORKER_RETRY_DELAY, Duration::from_secs(1)),
             MAX_WORKER_RETRY_DELAY
         );
+    }
+
+    #[test]
+    fn reference_failure_reason_maps_adr0041_codes() {
+        assert_eq!(
+            reference_failure_reason("CONTENT_PROTECTED"),
+            Some(PROTECTED_CONTENT)
+        );
+        assert_eq!(
+            reference_failure_reason("CHAT_FORWARDS_RESTRICTED"),
+            Some(PROTECTED_CONTENT)
+        );
+        assert_eq!(
+            reference_failure_reason("CHAT_WRITE_FORBIDDEN"),
+            Some(SENDER_NOT_IN_TARGET)
+        );
+        assert_eq!(
+            reference_failure_reason("ChatWriteForbidden"),
+            Some(SENDER_NOT_IN_TARGET)
+        );
+        assert_eq!(
+            reference_failure_reason("USER_NOT_PARTICIPANT"),
+            Some(SENDER_NOT_IN_TARGET)
+        );
+        assert_eq!(
+            reference_failure_reason("FILE_REFERENCE_EXPIRED"),
+            Some(REFERENCE_UNAVAILABLE)
+        );
+        assert_eq!(
+            reference_failure_reason("SOURCE_MEDIA_MISSING"),
+            Some(REFERENCE_UNAVAILABLE)
+        );
+        assert_eq!(reference_failure_reason("FLOOD_WAIT"), None);
+        assert_eq!(reference_failure_reason("TELEGRAM_CLIENT_ERROR"), None);
+        assert_eq!(reference_failure_reason("MESSAGE_NOT_RETURNED"), None);
+    }
+
+    #[test]
+    fn old_snapshot_without_path_still_parses_as_standard() {
+        let value = serde_json::json!({
+            "source": {"tg_chat_id": -1001, "tg_message_id": 7, "media_type": "VIDEO"},
+            "message": {"text": "hi", "parse_mode": "HTML"}
+        });
+        let snapshot: DeliverySnapshot = serde_json::from_value(value).expect("旧快照应可读");
+        assert_eq!(snapshot.path, DeliveryPath::Standard);
+        assert!(!snapshot.text_only);
+        let serialized = serde_json::to_value(&snapshot).expect("序列化旧快照");
+        assert!(
+            serialized.get("path").is_none(),
+            "Standard 不写 path，形状不变"
+        );
+    }
+
+    #[test]
+    fn reference_snapshot_round_trips_with_fallback() {
+        let snapshot = DeliverySnapshot {
+            source: DeliverySourceMessage {
+                tg_chat_id: -1001,
+                tg_message_id: 7,
+                media_type: Some("VIDEO".to_owned()),
+                group_message_ids: Vec::new(),
+            },
+            message: RenderedDeliveryMessage {
+                text: "caption".to_owned(),
+                parse_mode: DeliveryParseMode::Html,
+            },
+            text_only: false,
+            path: DeliveryPath::Reference,
+            receiver_identity_id: Some(25),
+            file_size: Some(2_809_897_270),
+            fallback_sender_identity_id: Some(28),
+            fallback_message: Some(RenderedDeliveryMessage {
+                text: "degraded {degraded_reason}".to_owned(),
+                parse_mode: DeliveryParseMode::Html,
+            }),
+            degraded_reason: None,
+            replaces_task_id: None,
+        };
+        let value = serde_json::to_value(&snapshot).expect("序列化引用快照");
+        assert_eq!(value["path"], "reference");
+        let back: DeliverySnapshot = serde_json::from_value(value).expect("引用快照往返");
+        assert_eq!(back.path, DeliveryPath::Reference);
+        assert_eq!(back.receiver_identity_id, Some(25));
+        assert_eq!(back.fallback_sender_identity_id, Some(28));
+    }
+
+    #[test]
+    fn reference_whitelist_rejects_arbitrary_sending() {
+        let ok = ReferenceWhitelistInput {
+            path: DeliveryPath::Reference,
+            action: DeliveryAction::Copy,
+            sender_identity_id: 25,
+            lease_identity_id: 25,
+            receiver_identity_id: Some(25),
+            file_size: Some(60 * 1024 * 1024),
+            media_group: false,
+            media_type: Some("VIDEO"),
+            has_fallback: true,
+            caption_single: true,
+        };
+        assert!(reference_whitelist_ok(ok));
+        assert!(reference_whitelist_ok(ReferenceWhitelistInput {
+            action: DeliveryAction::Resend,
+            ..ok
+        }));
+        for bad in [
+            ReferenceWhitelistInput {
+                path: DeliveryPath::Standard,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                path: DeliveryPath::Degraded,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                action: DeliveryAction::Forward,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                sender_identity_id: 28,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                receiver_identity_id: Some(99),
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                receiver_identity_id: None,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                file_size: Some(50 * 1024 * 1024),
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                file_size: None,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                media_group: true,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                media_type: Some("TEXT"),
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                media_type: None,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                has_fallback: false,
+                ..ok
+            },
+            ReferenceWhitelistInput {
+                caption_single: false,
+                ..ok
+            },
+        ] {
+            assert!(!reference_whitelist_ok(bad), "{bad:?}");
+        }
     }
 }

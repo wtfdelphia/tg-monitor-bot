@@ -8,8 +8,9 @@ use tgm_db::repo::{
     DeliveryTaskInput, DeliveryTaskWrite, EnqueueError, RuleConditionRecord, RuleRecord,
     TenantEventRecord, aggregate_ready_media_groups, enqueue_delivery_tasks,
     fanout_canonical_event, list_all_active_tenants, list_unfanned_canonical_event_ids,
-    list_unprocessed_tenant_event_ids, load_enabled_rules, load_media_group_members,
-    load_rule_version, load_tenant_event, load_tenant_plan, mark_canonical_event_fanned_out,
+    list_unprocessed_tenant_event_ids, load_enabled_rules, load_identity_kind,
+    load_media_group_members, load_rule_version, load_tenant_event, load_tenant_plan,
+    mark_canonical_event_fanned_out,
 };
 use tokio::sync::watch;
 
@@ -396,6 +397,12 @@ pub async fn process_tenant_event(
         .iter()
         .map(|matched| matched.matched_keyword.clone())
         .collect();
+    // ADR-0041 路由输入：接收身份类型与新版 custody 授权（存量未确认只降级）。
+    let receiver_kind = load_identity_kind(pool, tenant, event_record.receiver_identity_id).await?;
+    let custody_current = tgm_db::credentials::latest_custody_consent(pool, tenant)
+        .await?
+        .as_deref()
+        == Some(crate::control::CUSTODY_CONSENT_TEXT_VERSION);
     let mut tasks = Vec::with_capacity(matches.len());
     for matched in &matches {
         let record = raw_rules.get(&matched.rule_id).ok_or(AppError::NotFound)?;
@@ -410,18 +417,38 @@ pub async fn process_tenant_event(
             )
             .await?);
         };
-        let media = media_route(
-            &plan,
-            matched.action,
-            event_record.media_type.as_deref(),
-            event_record.file_size,
-        );
+        let media = media_route(MediaRouteInput {
+            plan: &plan,
+            action: matched.action,
+            media_type: event_record.media_type.as_deref(),
+            file_size: event_record.file_size,
+            receiver_kind: receiver_kind.as_deref(),
+            custody_current,
+            media_group: !members.is_empty(),
+        });
+        let (path, sender_identity_id, degraded_reason) = match media {
+            MediaRoute::Reference => (
+                crate::delivery::DeliveryPath::Reference,
+                event_record.receiver_identity_id,
+                None,
+            ),
+            MediaRoute::Degraded(reason) => (
+                crate::delivery::DeliveryPath::Degraded,
+                record.sender_identity_id,
+                Some(reason.to_owned()),
+            ),
+            MediaRoute::Direct | MediaRoute::TextOnly | MediaRoute::Relay => (
+                crate::delivery::DeliveryPath::Standard,
+                record.sender_identity_id,
+                None,
+            ),
+        };
         tasks.push(DeliveryTaskInput {
             rule_id: matched.rule_id,
             rule_version: matched.rule_version,
             target_tg_chat_id: record.target_tg_chat_id,
             target_ref: record.target_ref,
-            sender_identity_id: record.sender_identity_id,
+            sender_identity_id,
             notification_fingerprint: tgm_core::notification::notification_fingerprint(
                 event_record.sender_id,
                 &matched_keywords,
@@ -433,11 +460,20 @@ pub async fn process_tenant_event(
                 &event_record,
                 &version.snapshot,
                 &matched_keywords,
-                media == MediaRoute::TextOnly,
+                crate::delivery::FreezeDeliveryOptions {
+                    text_only: media == MediaRoute::TextOnly,
+                    path,
+                    receiver_identity_id: Some(event_record.receiver_identity_id.get()),
+                    file_size: event_record.file_size,
+                    fallback_sender_identity_id: (path == crate::delivery::DeliveryPath::Reference)
+                        .then(|| record.sender_identity_id.get()),
+                    degraded_reason: degraded_reason.clone(),
+                },
                 &members,
             )?,
             media_relay: media == MediaRoute::Relay,
-            dead_error_code: (media == MediaRoute::TooLarge).then(|| "MEDIA_TOO_LARGE".to_owned()),
+            dead_error_code: None,
+            degraded_reason,
         });
     }
     let writes = match enqueue_delivery_tasks(
@@ -470,34 +506,50 @@ pub async fn process_tenant_event(
     })
 }
 
-/// 一条命中任务的媒体怎么走（片 2 批准记录第 1、5 条与 free 档口径）。
+/// 一条命中任务的媒体怎么走（片 2 批准记录与 ADR-0041 双路径）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaRoute {
     /// 文字消息或 FORWARD：沿用原路径。FORWARD 读不到源消息仍判永久失败，不回落到中转。
     Direct,
     /// free 档 COPY / RESEND 的媒体：只发文字。
     TextOnly,
-    /// pro 档 COPY / RESEND 的媒体：跨身份中转。
+    /// pro 档 ≤50 MiB COPY / RESEND 的媒体：跨身份中转，Bot 发送。
     Relay,
-    /// pro 档但已知超过单文件上限：入队即判死。
-    TooLarge,
+    /// pro 档 >50 MiB：同身份引用复制，MTProto 采集身份发送（ADR-0041）。
+    Reference,
+    /// pro 档 >50 MiB 但引用条件不满足：Bot 发降级通知，带原因码，不静默 DEAD。
+    Degraded(&'static str),
 }
 
-pub fn media_route(
-    plan: &str,
-    action: RuleAction,
-    media_type: Option<&str>,
-    file_size: Option<i64>,
-) -> MediaRoute {
-    let is_media = media_type.is_some_and(|media_type| media_type != "TEXT");
-    if !is_media || action == RuleAction::Forward {
+#[derive(Debug, Clone, Copy)]
+pub struct MediaRouteInput<'a> {
+    pub plan: &'a str,
+    pub action: RuleAction,
+    pub media_type: Option<&'a str>,
+    pub file_size: Option<i64>,
+    pub receiver_kind: Option<&'a str>,
+    pub custody_current: bool,
+    pub media_group: bool,
+}
+
+pub fn media_route(input: MediaRouteInput<'_>) -> MediaRoute {
+    let is_media = input
+        .media_type
+        .is_some_and(|media_type| media_type != "TEXT");
+    if !is_media || input.action == RuleAction::Forward {
         return MediaRoute::Direct;
     }
-    if plan != "pro" {
+    if input.plan != "pro" {
         return MediaRoute::TextOnly;
     }
-    if file_size.is_some_and(|size| size > crate::media_relay::MEDIA_RELAY_MAX_BYTES) {
-        return MediaRoute::TooLarge;
+    if input
+        .file_size
+        .is_some_and(|size| size > crate::media_relay::MEDIA_RELAY_MAX_BYTES)
+    {
+        if input.media_group || input.receiver_kind != Some("mtproto") || !input.custody_current {
+            return MediaRoute::Degraded(crate::delivery::REFERENCE_UNAVAILABLE);
+        }
+        return MediaRoute::Reference;
     }
     MediaRoute::Relay
 }
@@ -619,8 +671,29 @@ mod worker_tests {
 
 #[cfg(test)]
 mod media_route_tests {
-    use super::{MediaRoute, media_route};
+    use super::{MediaRoute, MediaRouteInput, media_route};
+    use crate::delivery::REFERENCE_UNAVAILABLE;
     use crate::rule::RuleAction;
+
+    fn route(
+        plan: &str,
+        action: RuleAction,
+        media_type: Option<&str>,
+        file_size: Option<i64>,
+        receiver_kind: Option<&str>,
+        custody_current: bool,
+        media_group: bool,
+    ) -> MediaRoute {
+        media_route(MediaRouteInput {
+            plan,
+            action,
+            media_type,
+            file_size,
+            receiver_kind,
+            custody_current,
+            media_group,
+        })
+    }
 
     #[test]
     fn routes_follow_plan_action_and_size() {
@@ -642,12 +715,6 @@ mod media_route_tests {
             (
                 "pro",
                 RuleAction::Copy,
-                (Some("VIDEO"), Some(LIMIT + 1)),
-                MediaRoute::TooLarge,
-            ),
-            (
-                "pro",
-                RuleAction::Copy,
                 (Some("VIDEO"), Some(LIMIT)),
                 MediaRoute::Relay,
             ),
@@ -666,10 +733,80 @@ mod media_route_tests {
         ];
         for (plan, action, (media_type, file_size), expected) in cases {
             assert_eq!(
-                media_route(plan, action, media_type, file_size),
+                route(
+                    plan,
+                    action,
+                    media_type,
+                    file_size,
+                    Some("bot"),
+                    false,
+                    false
+                ),
                 expected,
                 "{plan} {action:?} {media_type:?} {file_size:?}"
             );
         }
+    }
+
+    #[test]
+    fn oversize_routes_reference_only_when_all_conditions_met() {
+        const LIMIT: i64 = 50 * 1024 * 1024;
+        let big = (Some("VIDEO"), Some(LIMIT + 1));
+        assert_eq!(
+            route(
+                "pro",
+                RuleAction::Copy,
+                big.0,
+                big.1,
+                Some("mtproto"),
+                true,
+                false
+            ),
+            MediaRoute::Reference
+        );
+        assert_eq!(
+            route(
+                "pro",
+                RuleAction::Resend,
+                big.0,
+                big.1,
+                Some("mtproto"),
+                true,
+                false
+            ),
+            MediaRoute::Reference
+        );
+        for (receiver, custody, group) in [
+            (Some("bot"), true, false),
+            (None, true, false),
+            (Some("mtproto"), false, false),
+            (Some("mtproto"), true, true),
+        ] {
+            assert_eq!(
+                route(
+                    "pro",
+                    RuleAction::Copy,
+                    big.0,
+                    big.1,
+                    receiver,
+                    custody,
+                    group
+                ),
+                MediaRoute::Degraded(REFERENCE_UNAVAILABLE),
+                "{receiver:?} custody={custody} group={group}"
+            );
+        }
+        assert_eq!(
+            route(
+                "pro",
+                RuleAction::Forward,
+                big.0,
+                big.1,
+                Some("mtproto"),
+                true,
+                false
+            ),
+            MediaRoute::Direct
+        );
     }
 }

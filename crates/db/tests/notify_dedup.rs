@@ -175,6 +175,7 @@ fn task(fixture: &Fixture, fingerprint: &str, target_chat: i64) -> DeliveryTaskI
         }),
         media_relay: false,
         dead_error_code: None,
+        degraded_reason: None,
     }
 }
 

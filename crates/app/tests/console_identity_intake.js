@@ -144,7 +144,7 @@ async function checks(source = script) {
     await state.start();
     assert.deepEqual(Object.keys(state.requests[0].body).sort(), ['api_hash', 'api_id', 'consent_text_version', 'identity_id']);
     assert.equal(state.requests[0].body.identity_id, 42);
-    assert.equal(state.requests[0].body.consent_text_version, 'custody-v0');
+    assert.equal(state.requests[0].body.consent_text_version, 'custody-v1');
     assert.equal(state.nodes.get('#identity-qr-image').hidden, false);
     assert.ok(state.nodes.get('#identity-qr-image').src.startsWith('data:image/svg+xml;'));
     state.responses.push({ body: { status: 'pending', qr_svg: svg.replace('256', '255'), expires_at: new Date(91000).toISOString() } });

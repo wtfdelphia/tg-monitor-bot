@@ -294,6 +294,9 @@ pub struct DeliveryTaskInput {
     pub media_relay: bool,
     /// 入队即判死的错误码（如 `MEDIA_TOO_LARGE`）。`None` = 正常 PENDING。
     pub dead_error_code: Option<String>,
+    /// ADR-0041 降级通知的原因码：任务照常 PENDING 由 Bot 发送，
+    /// 原因码写入 `last_error_code` 供用户自助判断，成功后保留可查。
+    pub degraded_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,6 +872,27 @@ pub async fn load_tenant_identity(
             .bind(tenant.get())
             .bind(identity_id)
             .fetch_optional(conn)
+            .await
+        })
+    })
+    .await
+}
+
+/// 读一个租户身份的 kind（`bot` / `mtproto`）。身份不存在返回 `None`。
+/// ADR-0041 路由用它判断接收身份能否走同身份引用复制。
+pub async fn load_identity_kind(
+    pool: &PgPool,
+    tenant: TenantId,
+    identity: IdentityId,
+) -> Result<Option<String>, sqlx::Error> {
+    tenant_tx(pool, tenant, |conn| {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT kind FROM identities WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant.get())
+            .bind(identity.get())
+            .fetch_optional(&mut *conn)
             .await
         })
     })
@@ -3962,7 +3986,7 @@ pub async fn enqueue_delivery_tasks(
                         )
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
                                 CASE WHEN $13::text IS NULL THEN 'PENDING' ELSE 'DEAD' END,
-                                $13,
+                                COALESCE($13::text, $14::text),
                                 CASE WHEN $13::text IS NULL THEN NULL ELSE clock_timestamp() END)
                         ON CONFLICT DO NOTHING
                         RETURNING id
@@ -3989,6 +4013,7 @@ pub async fn enqueue_delivery_tasks(
                         None
                     })
                     .bind(task.dead_error_code.as_deref())
+                    .bind(task.degraded_reason.as_deref())
                     .fetch_optional(&mut *conn)
                     .await?;
 
@@ -4209,6 +4234,179 @@ pub async fn claim_due_delivery_task(
             .bind(sender_identity_id)
             .fetch_optional(&mut *conn)
             .await
+        })
+    })
+    .await
+}
+
+/// ADR-0041 引用复制任务领取：只领路由标为 `reference`、发送身份为本
+/// MTProto 身份的任务，且必须持租约（僵尸 worker 领不到）。与 Bot 的
+/// [`claim_due_delivery_task`] 分开，后者的 `kind = 'bot'` 门控不变。
+pub async fn claim_reference_delivery_task(
+    pool: &PgPool,
+    tenant: TenantId,
+    lease: &LeaseGuard,
+) -> Result<Option<DeliveryTaskRecord>, sqlx::Error> {
+    let lease = lease.clone();
+    tenant_write_tx(pool, tenant, |conn| {
+        Box::pin(async move {
+            if !lease_is_held(&mut *conn, &lease).await? {
+                return Ok(None);
+            }
+            let kind: Option<String> = sqlx::query_scalar(
+                "SELECT kind FROM identities WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(tenant.get())
+            .bind(lease.identity_id.get())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if kind.as_deref() != Some("mtproto") {
+                return Ok(None);
+            }
+            crate::tenant_retention::lock_event_lifecycle_shared(conn, tenant).await?;
+            sqlx::query_as::<_, DeliveryTaskRecord>(
+                r#"
+                WITH candidate AS (
+                    SELECT id
+                      FROM delivery_tasks
+                     WHERE tenant_id = $1
+                       AND sender_identity_id = $2
+                       AND tenant_event_id IS NOT NULL
+                       AND telegram_random_id IS NOT NULL
+                       AND payload_snapshot ->> 'path' = 'reference'
+                       AND status IN ('PENDING', 'FAILED')
+                       AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
+                     ORDER BY created_at ASC, id ASC
+                     FOR UPDATE SKIP LOCKED
+                     LIMIT 1
+                )
+                UPDATE delivery_tasks AS task
+                   SET status = 'SENDING',
+                       updated_at = clock_timestamp()
+                  FROM candidate
+                 WHERE task.id = candidate.id
+                RETURNING task.id,
+                          task.tenant_event_id,
+                          task.rule_id,
+                          task.rule_version,
+                          task.target_tg_chat_id,
+                          task.sender_identity_id,
+                          task.action,
+                          task.status,
+                          task.attempt_count,
+                          task.next_retry_at,
+                          task.idem_key,
+                          task.telegram_random_id
+                "#,
+            )
+            .bind(tenant.get())
+            .bind(lease.identity_id)
+            .fetch_optional(&mut *conn)
+            .await
+        })
+    })
+    .await
+}
+
+/// ADR-0041 引用失败降级：同一事务里把引用任务终结为带原因码的 `DEAD`，
+/// 并插入一条 Bot 发送的降级通知替代任务。原任务路由列与快照不可变，
+/// 所以降级只能是替代任务；两者是同一次投递的两个阶段，替代任务不
+/// 再占用通知去重名额。返回替代任务 id；原任务不在 `SENDING` 时返回
+/// `None`（已被回收或终结，调用方不重复降级）。
+pub async fn replace_reference_with_degraded(
+    pool: &PgPool,
+    tenant: TenantId,
+    task_id: i64,
+    reason_code: &str,
+    fallback_sender_identity_id: i64,
+    degraded_snapshot: Value,
+) -> Result<Option<i64>, sqlx::Error> {
+    let reason_code = reason_code.to_owned();
+    tenant_write_tx(pool, tenant, |conn| {
+        Box::pin(async move {
+            crate::tenant_retention::lock_event_lifecycle_shared(conn, tenant).await?;
+            let original = sqlx::query_as::<_, (Option<i64>, Option<i64>, Option<i32>, i64, String, i32)>(
+                r#"
+                UPDATE delivery_tasks
+                   SET status = 'DEAD',
+                       attempt_count = attempt_count + 1,
+                       last_error_code = $3,
+                       completed_at = clock_timestamp(),
+                       updated_at = clock_timestamp()
+                 WHERE tenant_id = $1
+                   AND id = $2
+                   AND status = 'SENDING'
+                   AND payload_snapshot ->> 'path' = 'reference'
+                RETURNING tenant_event_id, rule_id, rule_version,
+                          target_tg_chat_id, action, attempt_count
+                "#,
+            )
+            .bind(tenant.get())
+            .bind(task_id)
+            .bind(&reason_code)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((tenant_event_id, rule_id, rule_version, target_tg_chat_id, _action, attempt)) =
+                original
+            else {
+                return Ok(None);
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO delivery_logs (task_id, attempt, ok, error_code)
+                VALUES ($1, $2, FALSE, $3)
+                "#,
+            )
+            .bind(task_id)
+            .bind(attempt)
+            .bind(&reason_code)
+            .execute(&mut *conn)
+            .await?;
+            let idem_key = format!("degraded:{task_id}");
+            let mut degraded_id = None;
+            for _ in 0..16 {
+                let telegram_random_id = delivery_random_id()?;
+                degraded_id = sqlx::query_scalar::<_, i64>(
+                    r#"
+                    INSERT INTO delivery_tasks (
+                        tenant_id, tenant_event_id, rule_id, rule_version,
+                        target_tg_chat_id, sender_identity_id, action,
+                        telegram_random_id, payload_snapshot, idem_key,
+                        status, last_error_code
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, 'COPY', $7, $8, $9,
+                            'PENDING', $10)
+                    ON CONFLICT DO NOTHING
+                    RETURNING id
+                    "#,
+                )
+                .bind(tenant.get())
+                .bind(tenant_event_id)
+                .bind(rule_id)
+                .bind(rule_version)
+                .bind(target_tg_chat_id)
+                .bind(fallback_sender_identity_id)
+                .bind(telegram_random_id)
+                .bind(&degraded_snapshot)
+                .bind(&idem_key)
+                .bind(&reason_code)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if degraded_id.is_some() {
+                    break;
+                }
+                degraded_id = sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM delivery_tasks WHERE tenant_id = $1 AND idem_key = $2",
+                )
+                .bind(tenant.get())
+                .bind(&idem_key)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if degraded_id.is_some() {
+                    break;
+                }
+            }
+            Ok(degraded_id)
         })
     })
     .await

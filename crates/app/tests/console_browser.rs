@@ -50,7 +50,7 @@ async fn qr_http_stub(request: Request, next: Next, polls: &AtomicUsize) -> Resp
             .await
             .expect("读取浏览器 QR 桩请求失败");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("解析 QR 桩请求失败");
-        assert_eq!(body["consent_text_version"], "custody-v0");
+        assert_eq!(body["consent_text_version"], "custody-v1");
         assert!(body["identity_id"].as_i64().is_some());
         polls.store(0, Ordering::SeqCst);
         let mut response = pending();

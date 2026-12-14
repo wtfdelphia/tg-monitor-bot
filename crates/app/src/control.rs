@@ -2262,7 +2262,7 @@ fn validate_bot_token(token: &str) -> Result<i64, ApiError> {
 }
 
 /// 当前凭据代持授权文本的版本（spec/06 §2.2）。正文属于 WP-8 的法务工作，这一版是占位。
-pub const CUSTODY_CONSENT_TEXT_VERSION: &str = "custody-v0";
+pub const CUSTODY_CONSENT_TEXT_VERSION: &str = "custody-v1";
 
 /// 登录中的一条 MTProto 连接。进入终态时 `driver` 被取走并关闭。
 pub struct QrLoginEntry {

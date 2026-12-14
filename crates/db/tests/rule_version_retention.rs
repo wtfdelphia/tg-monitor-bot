@@ -31,6 +31,7 @@ impl Seed {
             }),
             media_relay: false,
             dead_error_code: None,
+            degraded_reason: None,
         }
     }
 }
