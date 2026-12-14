@@ -447,6 +447,8 @@ pub struct SourceSubscriptionRecord {
     pub receiver_identity_id: i64,
     pub enabled: bool,
     pub discovered: bool,
+    pub authorized_by: Option<i64>,
+    pub authorized_at: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -457,6 +459,9 @@ pub struct IdentityRecord {
     pub display_name: Option<String>,
     pub status: String,
     pub flood_wait_until: Option<String>,
+    /// 平台共享身份（tenant_id 为 NULL）；不能用作源订阅接收身份。
+    #[sqlx(default)]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -538,6 +543,7 @@ impl IdentityWriteRecord {
             display_name: self.display_name,
             status: self.status,
             flood_wait_until: self.flood_wait_until,
+            shared: false,
         }
     }
 }
@@ -561,6 +567,10 @@ pub struct DashboardSummaryRecord {
 pub struct SourceSubscriptionCreateInput {
     pub tg_chat_id: i64,
     pub receiver_identity_id: IdentityId,
+    /// 创建订阅的租户 owner/admin 的 Telegram user id。
+    /// 手工添加即授权声明：写入 authorized_by，订阅才可启用
+    /// （spec/06 约束 1 的准入条件仍由 update 路径强制）。
+    pub authorized_by: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -664,7 +674,7 @@ pub async fn list_tenant_identities(
         Box::pin(async move {
             sqlx::query_as::<_, IdentityRecord>(
                 r#"
-                SELECT id, kind, tg_user_id, display_name,
+                SELECT id, kind, tg_user_id, display_name, (tenant_id IS NULL) AS shared,
                        CASE WHEN kind = 'bot' AND status = 'flood_wait'
                                   AND flood_wait_until <= clock_timestamp()
                             THEN 'offline' ELSE status END AS status,
@@ -790,7 +800,8 @@ pub async fn list_source_subscriptions(
         Box::pin(async move {
             sqlx::query_as::<_, SourceSubscriptionRecord>(
                 r#"
-                SELECT id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered
+                SELECT id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered,
+                       authorized_by, authorized_at::text AS authorized_at
                   FROM source_subscriptions
                  WHERE tenant_id = $1
                    AND (
@@ -830,7 +841,8 @@ pub async fn load_source_subscription(
         Box::pin(async move {
             sqlx::query_as::<_, SourceSubscriptionRecord>(
                 r#"
-                SELECT id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered
+                SELECT id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered,
+                       authorized_by, authorized_at::text AS authorized_at
                   FROM source_subscriptions
                  WHERE tenant_id = $1 AND id = $2
                 "#,
@@ -1692,17 +1704,24 @@ pub async fn create_source_subscription(
             sqlx::query_as::<_, SourceSubscriptionRecord>(
                 r#"
                 INSERT INTO source_subscriptions
-                    (tenant_id, tg_chat_id, receiver_identity_id, enabled, discovered, updated_at)
-                VALUES ($1, $2, $3, FALSE, FALSE, clock_timestamp())
+                    (tenant_id, tg_chat_id, receiver_identity_id, enabled, discovered,
+                     authorized_by, authorized_at, updated_at)
+                VALUES ($1, $2, $3, FALSE, FALSE, $4, clock_timestamp(), clock_timestamp())
                 ON CONFLICT (tenant_id, tg_chat_id, receiver_identity_id)
                 DO UPDATE SET
+                    authorized_by = COALESCE(source_subscriptions.authorized_by,
+                                             EXCLUDED.authorized_by),
+                    authorized_at = COALESCE(source_subscriptions.authorized_at,
+                                             EXCLUDED.authorized_at),
                     updated_at = clock_timestamp()
-                RETURNING id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered
+                RETURNING id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered,
+                          authorized_by, authorized_at::text AS authorized_at
                 "#,
             )
             .bind(tenant.get())
             .bind(input.tg_chat_id)
             .bind(input.receiver_identity_id.get())
+            .bind(input.authorized_by)
             .fetch_one(&mut *conn)
             .await
         })
@@ -1772,7 +1791,8 @@ pub async fn update_source_subscription(
                        receiver_identity_id = COALESCE($4, receiver_identity_id),
                        updated_at = clock_timestamp()
                  WHERE tenant_id = $1 AND id = $2
-                RETURNING id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered
+                RETURNING id, tg_chat_id, title, username, receiver_identity_id, enabled, discovered,
+                          authorized_by, authorized_at::text AS authorized_at
                 "#,
             )
             .bind(tenant.get())

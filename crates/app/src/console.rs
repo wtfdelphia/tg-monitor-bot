@@ -21,6 +21,7 @@ pub fn route() -> Router<crate::control::ControlPlaneState> {
         .route("/console/rules/{id}", get(rule_editor_page))
         .route("/console/keywords", get(keywords_page))
         .route("/console/targets", get(targets_page))
+        .route("/console/sources", get(sources_page))
 }
 
 async fn login_page() -> Html<&'static str> {
@@ -58,6 +59,10 @@ async fn keywords_page(Authenticated(_): Authenticated) -> Html<&'static str> {
 }
 
 async fn targets_page(Authenticated(_): Authenticated) -> Html<&'static str> {
+    Html(CONSOLE_PAGE)
+}
+
+async fn sources_page(Authenticated(_): Authenticated) -> Html<&'static str> {
     Html(CONSOLE_PAGE)
 }
 
@@ -192,7 +197,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </head>
 <body>
 <div class="layout">
-<nav class="nav"><div class="brand">TGM Console</div><a href="/console/identities">身份</a><a href="/console/rules">规则列表</a><a href="/console/keywords">关键词</a><a href="/console/targets">目标频道</a></nav>
+<nav class="nav"><div class="brand">TGM Console</div><a href="/console/identities">身份</a><a href="/console/rules">规则列表</a><a href="/console/keywords">关键词</a><a href="/console/targets">目标频道</a><a href="/console/sources">源频道</a></nav>
 <main class="main"><div class="top"><div><h1 id="title">控制台</h1><div id="me" class="muted">正在读取当前身份…</div></div><div class="actions"><button id="sessions-open" class="secondary" type="button" disabled>会话管理</button><button id="logout" class="danger-button" type="button" disabled>退出登录</button></div></div><section id="sessions-panel" class="card" hidden></section><section id="content" class="card"><div class="empty">正在加载页面…</div></section></main>
 </div>
 <script>
@@ -280,7 +285,7 @@ function renderTable(headers,rows){return '<div class="table-scroll" tabindex="0
 function identityStatus(status){const cls=status==='online'?'status-ok':status==='offline'?'status-off':'status-warn';return '<span class="'+cls+'">'+escapeHtml(status)+'</span>'}
 function targetStatus(item){return item.enabled?'<span class="status-ok">启用</span>':'<span class="status-off">停用</span>'}
 function readOnlyNotice(){return '<div id="console-readonly-notice" class="notice">当前角色为只读，仅可查看数据；写操作需要租户所有者或管理员。</div>'}
-function enforceReadOnly(){if(canWrite)return;if(!document.querySelector('#console-readonly-notice'))content.insertAdjacentHTML('afterbegin',readOnlyNotice());['[data-identity-reset]','[data-identity-delete]','[data-identity-edit]','[data-keyword-toggle]','[data-keyword-delete]','[data-keyword-edit]','[data-target-toggle]','[data-target-delete]','[data-target-edit]'].forEach(selector=>document.querySelectorAll(selector).forEach(element=>{(element.closest('details')||element.closest('.actions')||element).style.display='none'}));['#keyword-form','#keyword-test','#keyword-import-label','#target-form','a[href="/console/rules/new"]'].forEach(selector=>document.querySelectorAll(selector).forEach(element=>{element.style.display='none'}));document.querySelectorAll('a[href^="/console/rules/"]').forEach(element=>{element.style.display='none'})}
+function enforceReadOnly(){if(canWrite)return;if(!document.querySelector('#console-readonly-notice'))content.insertAdjacentHTML('afterbegin',readOnlyNotice());['[data-identity-reset]','[data-identity-delete]','[data-identity-edit]','[data-keyword-toggle]','[data-keyword-delete]','[data-keyword-edit]','[data-target-toggle]','[data-target-delete]','[data-target-edit]','[data-source-toggle]'].forEach(selector=>document.querySelectorAll(selector).forEach(element=>{(element.closest('details')||element.closest('.actions')||element).style.display='none'}));['#keyword-form','#keyword-test','#keyword-import-label','#target-form','#source-form','a[href="/console/rules/new"]'].forEach(selector=>document.querySelectorAll(selector).forEach(element=>{element.style.display='none'}));document.querySelectorAll('a[href^="/console/rules/"]').forEach(element=>{element.style.display='none'})}
 
 async function identities(){
   identityIntakeCleanup();
@@ -437,6 +442,19 @@ async function keywords(){
   document.querySelectorAll('[data-keyword-toggle]').forEach(button=>button.addEventListener('click',()=>runWrite(button,async()=>{await writeApi('/api/v1/keywords/'+button.dataset.keywordToggle,'PATCH',{enabled:button.dataset.enabled!=='true'});await keywords()})));
   document.querySelectorAll('[data-keyword-delete]').forEach(button=>button.addEventListener('click',()=>runWrite(button,async()=>{if(!window.confirm('确定删除这个关键词吗？'))return;await writeApi('/api/v1/keywords/'+button.dataset.keywordDelete,'DELETE');await keywords()})));
   document.querySelectorAll('[data-keyword-edit]').forEach(form=>form.addEventListener('submit',async event=>{event.preventDefault();const data=new FormData(form);await runWrite(form,async()=>{await writeApi('/api/v1/keywords/'+form.dataset.keywordEdit,'PATCH',{word:data.get('word'),match_type:data.get('match_type'),category:data.get('category')||null,priority:Number(data.get('priority'))});await keywords()})}));
+}
+
+async function sources(){
+  title.textContent='源频道';
+  const [body,identitiesBody]=await Promise.all([apiAllPages('/api/v1/sources'),apiAllPages('/api/v1/identities')]);
+  const receivers=identitiesBody.items.filter(item=>item.shared!==true);
+  const receiverLabel=id=>{const item=identitiesBody.items.find(identity=>String(identity.id)===String(id));return item?escapeHtml(item.display_name||item.tg_user_id||item.id)+' · '+escapeHtml(item.kind):escapeHtml(id)};
+  const identityOptions=receivers.map(item=>'<option value="'+item.id+'">'+escapeHtml(item.display_name||item.tg_user_id||item.id)+' · '+escapeHtml(item.kind)+'</option>').join('');
+  const rows=body.items.map(item=>'<tr><td>'+escapeHtml(item.tg_chat_id)+'</td><td>'+escapeHtml(item.title||'—')+(item.username?'<div class="muted">@'+escapeHtml(item.username)+'</div>':'')+'</td><td>'+receiverLabel(item.receiver_identity_id)+'</td><td>'+(item.enabled?'<span class="status-ok">启用</span>':'<span class="status-off">停用</span>')+'</td><td>'+(item.authorized_by?escapeHtml(item.authorized_by)+(item.authorized_at?'<div class="muted">'+escapeHtml(item.authorized_at)+'</div>':''):'<span class="status-warn">待授权</span>')+'</td><td><div class="actions"><button data-source-toggle="'+item.id+'" data-enabled="'+item.enabled+'" type="button"'+(!item.enabled&&!item.authorized_by?' disabled title="待授权的订阅不能启用；用相同频道与接收身份重新添加可完成授权"':'')+'>'+(item.enabled?'停用':'启用')+'</button></div></td></tr>');
+  content.innerHTML='<div class="notice">源频道填写已解析的 Telegram chat_id，例如 -1001234567890，并选择接收身份（MTProto 账号或 Bot）。添加即记录授权人并自动启用；接收身份必须已加入该频道，否则收不到消息。待授权的旧订阅用相同频道与接收身份重新添加即可完成授权。</div><form id="source-form" class="toolbar"><input name="chat" placeholder="Telegram chat_id，例如 -100..." required><select name="receiver_identity_id" required><option value="">选择接收身份</option>'+identityOptions+'</select><button>添加并启用</button></form>'+(rows.length?renderTable(['频道','名称','接收身份','状态','授权人','操作'],rows):'<div class="empty">暂无源频道。</div>');
+  document.querySelector('#source-form').addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.currentTarget);await runWrite(event.currentTarget,async()=>{const created=await writeApi('/api/v1/sources','POST',{chat:form.get('chat'),receiver_identity_id:Number(form.get('receiver_identity_id'))});await writeApi('/api/v1/sources/'+encodeURIComponent(created.id),'PATCH',{enabled:true});await sources()})});
+  document.querySelectorAll('[data-source-toggle]').forEach(button=>button.addEventListener('click',()=>runWrite(button,async()=>{await writeApi('/api/v1/sources/'+encodeURIComponent(button.dataset.sourceToggle),'PATCH',{enabled:button.dataset.enabled!=='true'});await sources()})));
+  enforceReadOnly();
 }
 
 async function targets(){
@@ -684,7 +702,7 @@ async function ruleEditor(){
   bindRuleHistory(id,current.version);
 }
 
-loadMe().then(async authenticated=>{if(!authenticated)return;bindSessionControls();try{if(path==='/console/identities')await identities();else if(path==='/console/keywords')await keywords();else if(path==='/console/targets')await targets();else if(path==='/console/rules/new'||path.startsWith('/console/rules/'))await ruleEditor();else await rules();enforceReadOnly()}catch(error){showError(error)}}).catch(showError);
+loadMe().then(async authenticated=>{if(!authenticated)return;bindSessionControls();try{if(path==='/console/identities')await identities();else if(path==='/console/keywords')await keywords();else if(path==='/console/targets')await targets();else if(path==='/console/sources')await sources();else if(path==='/console/rules/new'||path.startsWith('/console/rules/'))await ruleEditor();else await rules();enforceReadOnly()}catch(error){showError(error)}}).catch(showError);
 </script>
 </body>
 </html>"###;
@@ -716,6 +734,14 @@ mod tests {
         let response = root_response(false);
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::LOCATION).is_none());
+    }
+
+    #[test]
+    fn console_page_links_and_dispatches_sources_page() {
+        assert!(CONSOLE_PAGE.contains("href=\"/console/sources\""));
+        assert!(CONSOLE_PAGE.contains("path==='/console/sources'"));
+        assert!(CONSOLE_PAGE.contains("async function sources()"));
+        assert!(CONSOLE_PAGE.contains("'/api/v1/sources'"));
     }
 
     #[test]
