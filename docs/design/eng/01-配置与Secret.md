@@ -49,7 +49,7 @@ root/user 身份差异及启动步骤见 `../../../deploy/native/README.md` 的�
 | `TGM_PROFILE` | 全部 | `production` / `development`，决定 §四 的严格程度 |
 | `RUST_LOG` | 全部 | 默认 `info,sqlx=warn`，见 §4.5 |
 | `TGM_DB_URL_APP` | 全部常驻角色 | `app_user` 的连接串，经 PgBouncer |
-| `TGM_DB_URL_EXECUTION` | control-plane / mtproto-worker / delivery | `app_user` 直连 PG，仅执行在线标记，不得走 transaction pooling；生产必填，开发未配置时复用直连业务参数。与业务池必须指向同一数据库，不能用 owner 或清理角色 |
+| `TGM_DB_URL_EXECUTION` | control-plane / mtproto-worker / delivery（bot-gateway 开轮询时亦需） | `app_user` 直连 PG，仅执行在线标记，不得走 transaction pooling；生产必填，开发未配置时复用直连业务参数。与业务池必须指向同一数据库，不能用 owner 或清理角色 |
 | `TGM_DB_URL_AUTH` | control-plane / bot-gateway | `auth_lookup` 的独立池（`../spec/05-安全与租户隔离.md` §3.7） |
 | `TGM_DB_URL_OPS` | control-plane | `platform_ops`，只供 `admin_tx`（`00-工程约定.md` §4.2） |
 | `TGM_DB_URL_OWNER` | 仅 `tgm migrate` | 持有 `tgm_owner` 的角色。`tgm_owner` 自身 `NOLOGIN`，本地为 `postgres`。**常驻进程不得持有** |
@@ -89,7 +89,11 @@ root/user 身份差异及启动步骤见 `../../../deploy/native/README.md` 的�
 | `TGM_METRICS_LISTEN_ADDR` | control-plane | 可选。设置后在该回环地址起私有 `/metrics` 监听（G5，`../ops/01-上线就绪与运维.md` §三）；不设置就不暴露指标。**必须是回环地址**，过宽配置被拒 |
 | `TGM_DATA_BOT_SECRET_TOKEN` | bot-gateway | 数据 Bot Webhook 的 `secret_token`，只允许 `A-Za-z0-9_-`，长度 1–256 |
 | `TGM_DATA_BOT_IDENTITY_ID` | bot-gateway | 接收该 Webhook 的 `identities.id`，必须指向 `kind='bot'` 的身份 |
-| `TGM_BOT_GATEWAY_LISTEN_ADDR` | bot-gateway | 默认 `127.0.0.1:8081`，只监听反向代理内侧 |
+| `TGM_BOT_GATEWAY_LISTEN_ADDR` | bot-gateway | 默认 `127.0.0.1:8081`，只监听反向代理内侧（Docker 形态例外见下方提示框） |
+| `TGM_BOT_GATEWAY_POLLING` | bot-gateway（可选） | getUpdates 轮询开关（PR #187）。仅字面量 `true` 启用，默认关闭、只走 webhook；启用后与 webhook 并行、幂等键去重，种子期无公网入口时使用（`../ops/00-部署与运行时.md` §三） |
+| `TGM_BOT_GATEWAY_POLL_TIMEOUT_SECS` | bot-gateway（可选） | 长轮询超时秒数，默认 30；解析失败回退 30，取值钳制到 0–50（Telegram 上限 50） |
+| `TGM_BOT_GATEWAY_POLL_BASE_URL` | bot-gateway（可选） | Bot API 地址，默认 `https://api.telegram.org`；空值回退默认 |
+| `TGM_DATA_BOT_TENANT_ID` | bot-gateway（轮询时必填） | 轮询绑定的租户 id，正整数且租户须存在。部署时配置，不从 `identities` 表反查（FORCE RLS 下裸池查询会报错，PR #187 实测）；不开轮询时不需要 |
 | `HTTP_PROXY` | control-plane / bot-gateway / delivery（可选） | 出站 HTTP 代理。control-plane 用 reqwest 调 Telegram HTTPS（OIDC token 换取 / JWKS / 控制 Bot Bot API）；bot-gateway 与 delivery 同为面向 Telegram 的角色，一并放行。未设置时直连。代理地址由部署时角色环境文件注入，本文不登记具体地址 |
 | `HTTPS_PROXY` | control-plane / bot-gateway / delivery（可选） | 出站 HTTPS 代理，语义与 `HTTP_PROXY` 同；未设置时直连。代理地址由部署时角色环境文件注入，本文不登记具体地址 |
 | `NO_PROXY` | control-plane / bot-gateway / delivery（可选） | 代理例外名单；命中者不走代理（如本地回环地址）。与上两行同批放行（PR #184） |
@@ -99,6 +103,14 @@ root/user 身份差异及启动步骤见 `../../../deploy/native/README.md` 的�
 > （`../ops/00-部署与运行时.md`）。默认值选回环的理由是
 > 配错时的失败方向：绑回环配错 = 连不上（吵闹），
 > 绑 `0.0.0.0` 配错 = 无鉴权前置的服务直接上公网（安静）。
+>
+> **Docker 形态例外**：容器内须显式设 `TGM_LISTEN_ADDR=0.0.0.0:8080`
+> 与 `TGM_BOT_GATEWAY_LISTEN_ADDR=0.0.0.0:8081`，否则宿主发布的端口
+> 转发到容器网卡 IP、连不通回环监听；边界改由宿主侧只回环 published
+> 与双网络划分执行，见 `../ops/00-部署与运行时.md` §0.1。native 形态
+> 无此例外，保持默认回环。代码不对这两个变量做回环校验（只有
+> `TGM_METRICS_LISTEN_ADDR` 强制回环），例外靠编排定版与拓扑断言守，
+> 不是靠代码拦。
 
 `TGM_DB_URL_OWNER` 那一行是硬纪律：owner 连接串只在迁移时存在。
 若常驻进程能拿到它，`../spec/05-安全与租户隔离.md` §3.3 纪律 1
