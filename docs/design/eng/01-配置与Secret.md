@@ -49,7 +49,7 @@ root/user 身份差异及启动步骤见 `../../../deploy/native/README.md` 的�
 | `TGM_PROFILE` | 全部 | `production` / `development`，决定 §四 的严格程度 |
 | `RUST_LOG` | 全部 | 默认 `info,sqlx=warn`，见 §4.5 |
 | `TGM_DB_URL_APP` | 全部常驻角色 | `app_user` 的连接串，经 PgBouncer |
-| `TGM_DB_URL_EXECUTION` | control-plane / mtproto-worker / delivery（bot-gateway 开轮询时亦需） | `app_user` 直连 PG，仅执行在线标记，不得走 transaction pooling；生产必填，开发未配置时复用直连业务参数。与业务池必须指向同一数据库，不能用 owner 或清理角色 |
+| `TGM_DB_URL_EXECUTION` | control-plane / mtproto-worker / delivery（bot-gateway 开轮询时亦需） | `app_user` 直连 PG，仅执行在线标记，不得走 transaction pooling；生产必填，开发未配置时复用直连业务参数。与业务池必须指向同一数据库，不能用 owner 或清理角色。校验时机分角色：production 下 control-plane / mtproto-worker / delivery 缺失由 preflight `check()` 拦；bot-gateway 轮询所需不在 `check()` 的必填判定内，配错到启动轮询读 token 时才报错（运行期校验，preflight 不拦） |
 | `TGM_DB_URL_AUTH` | control-plane / bot-gateway | `auth_lookup` 的独立池（`../spec/05-安全与租户隔离.md` §3.7） |
 | `TGM_DB_URL_OPS` | control-plane | `platform_ops`，只供 `admin_tx`（`00-工程约定.md` §4.2） |
 | `TGM_DB_URL_OWNER` | 仅 `tgm migrate` | 持有 `tgm_owner` 的角色。`tgm_owner` 自身 `NOLOGIN`，本地为 `postgres`。**常驻进程不得持有** |
@@ -93,7 +93,7 @@ root/user 身份差异及启动步骤见 `../../../deploy/native/README.md` 的�
 | `TGM_BOT_GATEWAY_POLLING` | bot-gateway（可选） | getUpdates 轮询开关（PR #187）。仅字面量 `true` 启用，默认关闭、只走 webhook；启用后与 webhook 并行、幂等键去重，种子期无公网入口时使用（`../ops/00-部署与运行时.md` §三） |
 | `TGM_BOT_GATEWAY_POLL_TIMEOUT_SECS` | bot-gateway（可选） | 长轮询超时秒数，默认 30；解析失败回退 30，取值钳制到 0–50（Telegram 上限 50） |
 | `TGM_BOT_GATEWAY_POLL_BASE_URL` | bot-gateway（可选） | Bot API 地址，默认 `https://api.telegram.org`；空值回退默认 |
-| `TGM_DATA_BOT_TENANT_ID` | bot-gateway（轮询时必填） | 轮询绑定的租户 id，正整数且租户须存在。部署时配置，不从 `identities` 表反查（FORCE RLS 下裸池查询会报错，PR #187 实测）；不开轮询时不需要 |
+| `TGM_DATA_BOT_TENANT_ID` | bot-gateway（轮询时必填） | 轮询绑定的租户 id，正整数且租户须存在。部署时配置，不从 `identities` 表反查（FORCE RLS 下裸池查询会报错，PR #187 实测）；不开轮询时不需要。运行期校验：不在 preflight `check()` 内，启用轮询启动时才校验缺失 / 非正整数 / 租户不存在，preflight 不拦 |
 | `HTTP_PROXY` | control-plane / bot-gateway / delivery（可选） | 出站 HTTP 代理。control-plane 用 reqwest 调 Telegram HTTPS（OIDC token 换取 / JWKS / 控制 Bot Bot API）；bot-gateway 与 delivery 同为面向 Telegram 的角色，一并放行。未设置时直连。代理地址由部署时角色环境文件注入，本文不登记具体地址 |
 | `HTTPS_PROXY` | control-plane / bot-gateway / delivery（可选） | 出站 HTTPS 代理，语义与 `HTTP_PROXY` 同；未设置时直连。代理地址由部署时角色环境文件注入，本文不登记具体地址 |
 | `NO_PROXY` | control-plane / bot-gateway / delivery（可选） | 代理例外名单；命中者不走代理（如本地回环地址）。与上两行同批放行（PR #184） |
